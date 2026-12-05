@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -7,7 +8,7 @@ from urllib.parse import urlsplit
 import aiohttp
 from aiohttp import web
 
-from conftest import MOVIE, status, wait_for
+from conftest import MOVIE, status, ts_packets, wait_for
 from xcbuffer import app as app_module
 from xcbuffer import vod as vod_module
 from xcbuffer.app import CONNECTION, RELAY, VOD, VPN, _relay_token
@@ -15,6 +16,7 @@ from xcbuffer.upstream import UpstreamError
 
 MOVIE_URL = "/movie/user/pass/1.mp4"
 LIVE_URL = "/live/user/pass/5.ts"
+CATCHUP_URL = "/timeshift/user/pass/4/2026-10-26:15-00/5.ts"
 
 
 async def test_login_points_tv_at_proxy(provider, settings, make_proxy):
@@ -442,12 +444,140 @@ async def test_channel_names_survive_restart(provider, settings, make_proxy):
 async def test_catch_up_is_named_after_its_channel(provider, settings, make_proxy):
     client = await make_proxy(settings)
     await client.get("/player_api.php?username=u&password=p&action=get_live_streams")
-    await client.get("/timeshift/u/p/60/2026-10-26:15-00/5.ts")
+    await (await client.get(CATCHUP_URL)).read()
     viewer = (await status(client))["viewer"]
-    assert viewer["content"] == "timeshift 5 2026-10-26:15-00"
+    assert viewer["content"] == "timeshift 5_2026-10-26_15-00_4"
     assert viewer["name"] == "Kanal 5"
-    await client.get("/streaming/timeshift.php?username=u&password=p&stream=5&start=2026-10-26:16-00&duration=60")
+    # A form the cache does not take is relayed, still named after its channel.
+    await client.get("/timeshift/u/p/60/2026-10-26:16-00/5.m3u8")
     assert (await status(client))["viewer"]["content"] == "timeshift 5 2026-10-26:16-00"
+
+
+async def test_catch_up_is_cached_like_a_movie(provider, settings, make_proxy):
+    provider.movie_delay = 0.005
+    programme = provider.programme
+    client = await make_proxy(settings)
+    await client.get("/player_api.php?username=u&password=p&action=get_live_streams")
+    resp = await client.get(CATCHUP_URL)
+    assert resp.status == 200
+    assert resp.headers["Content-Type"] == "video/mp2t"
+    first = await resp.content.readexactly(64 * 1024)
+    # The TV is paused; the programme keeps downloading.
+
+    async def complete():
+        vod = (await status(client))["vod"]
+        return vod and vod[0]["state"] == "complete" and vod[0]
+
+    item = await wait_for(complete, timeout=20)
+    assert item["kind"] == "timeshift"
+    assert item["name"] == "Kanal 5 · 2026-10-26 15:00"
+    assert item["duration"] == 4 * 60
+    # The URL gives the whole programme's length; times come from the bitrate
+    # of what was recorded.
+    assert abs(item["file_seconds"] - len(programme) / 188 * 0.004) < 2
+    assert first + await resp.content.read() == programme
+    requests = len(provider.stream_requests)
+    # Seeking, and the query form of the same programme, come from disk.
+    middle = await client.get(CATCHUP_URL, headers={"Range": "bytes=1000000-1999999"})
+    assert middle.status == 206
+    assert await middle.read() == programme[1000000:2000000]
+    query = "/streaming/timeshift.php?username=u&password=p&stream=5&start=2026-10-26:15-00&duration=4"
+    assert await (await client.get(query)).read() == programme
+    assert len(provider.stream_requests) == requests
+    assert provider.max_open_streams == 1
+
+
+def more_programme(provider, seconds: int) -> bytes:
+    """Make the provider's catch-up programme grow as if still on air."""
+    recorded = provider.programme
+    provider.programme = recorded + ts_packets(len(recorded) // 188 * 0.004, seconds * 250)
+    return recorded
+
+
+async def test_catch_up_still_on_air_grows_while_watched(provider, settings, make_proxy, monkeypatch):
+    monkeypatch.setattr(vod_module, "GROWTH_CHECK_SECONDS", 0.1)
+    client = await make_proxy(settings)
+    tv = await client.get(CATCHUP_URL)
+    first = len(provider.programme)
+    assert int(tv.headers["Content-Length"]) == first
+
+    async def size():
+        return (await status(client))["vod"][0]["size"]
+
+    await wait_for(lambda: _equals(size(), first))
+    recorded = more_programme(provider, 30)
+
+    async def grown():
+        # The TV goes on reading the programme, which wakes the download.
+        await tv.content.read(64 * 1024)
+        return await size() == len(provider.programme)
+
+    await wait_for(grown)
+    tv.close()
+    # The TV read to the end of what it was told and opens the programme
+    # again: from disk, with the new end.
+    requests = len(provider.stream_requests)
+    again = await client.get(CATCHUP_URL, headers={"Range": f"bytes={len(recorded)}-"})
+    assert again.status == 206
+    assert again.headers["Content-Range"].endswith(f"/{len(provider.programme)}")
+    assert await again.read() == provider.programme[len(recorded):]
+    assert len(provider.stream_requests) == requests
+
+
+async def _equals(value, expected) -> bool:
+    return await value == expected
+
+
+async def test_catch_up_past_the_known_end_asks_for_more(provider, settings, make_proxy):
+    client = await make_proxy(settings)
+    recorded = provider.programme
+    assert await (await client.get(CATCHUP_URL)).read() == recorded
+    more_programme(provider, 30)
+    more = await client.get(CATCHUP_URL, headers={"Range": f"bytes={len(recorded)}-"})
+    assert more.status == 206
+    assert more.headers["Content-Range"].endswith(f"/{len(provider.programme)}")
+    assert await more.read() == provider.programme[len(recorded):]
+    # Nothing more: the TV gets 416 and the copy on disk stays.
+    requests = len(provider.stream_requests)
+    past = await client.get(CATCHUP_URL, headers={"Range": f"bytes={len(provider.programme)}-"})
+    assert past.status == 416
+    item = (await status(client))["vod"][0]
+    assert item["state"] == "complete" and item["size"] == len(provider.programme)
+    assert item["error"] is None
+    assert await (await client.get(CATCHUP_URL)).read() == provider.programme
+    assert len(provider.stream_requests) == requests
+
+
+async def test_catch_up_without_byte_ranges_is_relayed(provider, settings, make_proxy, aiohttp_server):
+    app = web.Application()
+    app.router.add_get("/timeshift/{user}/{password}/{duration}/{start}/{name}", provider.live)
+    server = await aiohttp_server(app)
+    client = await make_proxy(settings, upstream_url=str(server.make_url("")).rstrip("/"))
+    resp = await client.get(CATCHUP_URL)
+    assert resp.status == 200
+    await resp.content.readexactly(188)
+    assert client.app[CONNECTION].holder is client.app[RELAY]
+    resp.close()
+
+
+async def test_player_hanging_up_before_the_answer_logs_no_error(settings, make_proxy, aiohttp_server, caplog):
+    async def slow(request):
+        await asyncio.sleep(0.5)
+        return web.Response(body=b"x" * 1000, content_type="video/mp2t")
+
+    app = web.Application()
+    app.router.add_get("/{tail:.*}", slow)
+    server = await aiohttp_server(app)
+    client = await make_proxy(settings, upstream_url=str(server.make_url("")).rstrip("/"))
+    # Like run_app, and unlike the test server, let the handler run on after
+    # the player hangs up.
+    client.server.runner.server.handler_cancellation = False
+    # A player seeking in catch-up drops the request it no longer wants.
+    for _ in range(3):
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(client.get("/play/stream.ts"), 0.1)
+    await asyncio.sleep(1)
+    assert "Error handling request" not in caplog.text
 
 
 async def test_pictures_on_other_hosts_go_through_the_proxy(provider, settings, make_proxy, aiohttp_server):

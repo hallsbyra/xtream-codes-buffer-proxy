@@ -19,6 +19,11 @@ single connection at a time.
   removed from disk again, except the last five minutes and the first and last
   16 MB of the file where containers keep their headers. A 25 GB 4K film
   therefore needs only a few GB of disk.
+- **Catch-up** programmes are recordings, so they are buffered like movies:
+  downloaded ahead while you pause, with seeking. Times are worked out from
+  the programme's bitrate, measured as it downloads. A programme still on air
+  keeps growing: while it is watched to its end, the proxy asks the provider
+  for more, and also when the player asks for bytes past the end it knows.
 - **Live channels** are written to a disk buffer of the same window. Pausing
   the player makes it fall behind live while the buffer keeps filling. If the
   player reconnects after the pause, it continues where it left off. The status
@@ -114,10 +119,10 @@ Things that have bitten us:
 - **HLS is not buffered.** Playlists and segments are relayed (and their URLs
   rewritten to go through the proxy), but only MPEG-TS live streams get the
   disk buffer. The status page marks HLS channels as unbuffered.
-- **Catch-up / timeshift** requests are relayed without buffering.
-- **Movies and episodes need byte ranges.** A title is only cached when the
-  provider answers range requests with its total size. Otherwise it is
-  relayed without buffering.
+- **Movies, episodes and catch-up need byte ranges.** A title is only cached
+  when the provider answers range requests with its total size. Otherwise it
+  is relayed without buffering. Catch-up fetched as HLS is not buffered
+  either.
 - **Disk space is freed with `fallocate` hole punching**, which needs a cache
   filesystem that supports it, such as ext4, XFS or Btrfs. Elsewhere played
   data stays on disk until the title is evicted.

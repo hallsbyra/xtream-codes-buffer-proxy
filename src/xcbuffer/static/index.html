@@ -219,9 +219,16 @@ function rangeBar(item) {
   return `<div class="bar">${segs}${marks}</div>`;
 }
 
+// Per kind of cached title: its name when unknown, what watching it is called and its rest.
+const KINDS = {
+  movie: { noun: "Movie", watching: "Watching a movie", rest: "the movie" },
+  series: { noun: "Episode", watching: "Watching an episode", rest: "the episode" },
+  timeshift: { noun: "Programme", watching: "Watching catch-up", rest: "the programme" },
+};
+
 function vodCard(item) {
   const est = item.duration_known ? "" : "≈ ";
-  const title = item.name || `${item.kind === "series" ? "Episode" : "Movie"} ${item.id}`;
+  const title = item.name || `${(KINDS[item.kind] || KINDS.movie).noun} ${item.id}`;
   const fill = item.window_seconds ? Math.min(item.ahead_seconds / item.window_seconds, 1) * 100 : 0;
   const waiting = item.viewers.some((v) => v.waiting);
   const who = item.viewers.map((v) => esc(v.peer)).join(", ");
@@ -320,24 +327,28 @@ function nowPlaying(s) {
     if (hls) return { level: "idle", what: "Watching TV", name, verdict: "No buffer on this channel",
                       hint: "The app fetches this channel as HLS. Choose MPEG-TS as stream format in the app to get a buffer." };
   }
-  if (kind === "timeshift")
-    return { level: "idle", what: "Watching catch-up", name: s.viewer.name || `Channel ${id}`,
-             verdict: "No buffer for catch-up", hint: "Catch-up is passed straight through from the provider." };
-  if (kind === "movie" || kind === "series") {
+  if (KINDS[kind]) {
+    const k = KINDS[kind];
     const item = s.vod.find((v) => v.key === `${kind}_${id}`);
-    if (item) {
-      const name = item.name || (kind === "series" ? "Episode" : "Movie");
-      const size = item.size || 1, total = item.duration;
-      const at = (bytes) => total ? bytes / size * total : null;
+    // A title the provider would not give in parts stays listed, without a size.
+    if (item && item.size) {
+      const name = item.name || k.noun;
+      const size = item.size, known = item.duration_known;
       const here = item.play_pos / size, aheadTo = (item.play_pos + item.ahead_bytes) / size;
-      return { what: kind === "series" ? "Watching an episode" : "Watching a movie", name,
+      // Times come from the bitrate, so a catch-up programme still on air
+      // shows what is recorded so far, not the whole programme.
+      return { what: k.watching, name, rest: k.rest,
                seconds: item.ahead_seconds, window, all: item.rest_downloaded,
                timeline: { segments: item.ranges.map(([a, b]) => [a / size, b / size]), played: here, here, aheadTo,
-                           left: "0:00", right: total ? clock(total) : "end",
-                           mid: total ? `You are at ${clock(at(item.play_pos))} · buffered to ${clock(at(item.play_pos + item.ahead_bytes))}`
+                           left: "0:00", right: known ? clock(item.file_seconds) : "end",
+                           mid: known ? `You are at ${clock(item.play_seconds)} · buffered to ${clock(item.play_seconds + item.ahead_seconds)}`
                                       : `You are at ${Math.round(here * 100)} %` } };
     }
-    return { level: "idle", what: kind === "series" ? "Watching an episode" : "Watching a movie", name: "",
+    if (kind === "timeshift" && content.split(" ").length > 2)
+      // Named "timeshift <channel> <start>": asked for in a form the proxy relays.
+      return { level: "idle", what: k.watching, name: s.viewer.name || "", verdict: "No buffer for this catch-up",
+               hint: "The app asks for catch-up in a form the proxy passes straight through, such as HLS. Choose MPEG-TS as stream format in the app to get a buffer." };
+    return { level: "idle", what: k.watching, name: kind === "timeshift" ? s.viewer.name || "" : "",
              verdict: "No buffer for this title", hint: "The provider does not let the proxy download it in parts." };
   }
   return { level: "idle", what: "Nothing is playing", name: "", verdict: "Start something on the TV" };
@@ -350,7 +361,7 @@ function renderNow(s) {
     if (n.all || n.seconds >= 300) { level = "good"; verdict = "Good – just watch"; }
     else if (n.seconds >= 60) { level = "ok"; verdict = "Pause for a while"; hint = hint || "That gives it time to download more."; }
     else { level = "bad"; verdict = "Pause and wait"; hint = hint || "Press pause and wait until it turns green."; }
-    if (n.all) hint = "The rest of the movie is already downloaded.";
+    if (n.all) hint = `The rest of ${n.rest} is already downloaded.`;
   }
   const amount = n.seconds == null ? "" : n.seconds >= 60
     ? `${Math.floor(n.seconds / 60)}<small>min buffered</small>`

@@ -30,6 +30,7 @@ import aiohttp
 from .config import Settings
 from .connection import ProviderConnection, Revoked
 from .diskio import pwrite_all
+from .live import TsClock
 from .meter import Notifier, RateMeter
 from .rangeset import RangeSet
 from .tunables import Tunables
@@ -57,6 +58,14 @@ MIN_WINDOW_SECONDS = 60
 FALLBACK_BYTE_RATE = 2.5 * 1024 * 1024
 # Above UHD Blu-ray rates; a duration giving more than this is not seconds.
 MAX_BYTE_RATE = 100_000_000 / 8
+# A catch-up programme may still be on air and grow. While it is watched and
+# downloaded to its end, ask this often whether the provider has more, and
+# stop asking after this many answers without.
+GROWTH_CHECK_SECONDS = 30
+GROWTH_CHECKS_WITHOUT = 3
+# Playback time a catch-up programme's bitrate is measured over: its length
+# in the URL is that of the whole programme, not of what is recorded yet.
+RATE_SAMPLE_SECONDS = 20
 
 
 def plausible_seconds(duration: float | None, size: int | None) -> float | None:
@@ -122,6 +131,14 @@ class VodFile:
         # The provider's file changed under us; the cache must be rebuilt
         self.stale = False
         self._punch_unsupported = False
+        # Catch-up: bytes per second of playback, measured from its PCR
+        self.measured_rate: float | None = None
+        # Catch-up: when the provider was last asked for more, answers
+        # without more since, and checks finished in total
+        self._size_checked = 0.0
+        self._without_growth = 0
+        self.growth_checks = 0
+        self._growth_asked = False
         self.write_pos: int | None = None
         self.rate = RateMeter()
         # Provider path including credentials; kept in memory only.
@@ -177,6 +194,8 @@ class VodFile:
     @property
     def byte_rate(self) -> float:
         """Bytes per second of playback."""
+        if self.measured_rate:
+            return self.measured_rate
         if self.size and self.duration:
             return self.size / self.duration
         return FALLBACK_BYTE_RATE
@@ -237,6 +256,8 @@ class VodFile:
         if at is not None and (at >= self.size or self.ranges.covered_from(at)):
             # Ran into bytes we already have; continue at the next gap.
             at = None
+        if self._growth_asked:
+            return self.size
         # A reader waiting for bytes comes first, the one nearest the start
         # first. When it is just ahead of the download it waits for it.
         waits = (self.ranges.first_missing(r.pos, self.size) for r in self.readers if r.waiting)
@@ -250,11 +271,38 @@ class VodFile:
         ):
             return at
         target = self.ranges.first_missing(self.play_pos, self.size)
+        if target is None and self._growth_due():
+            return self.size
         disk_low = free < self.cache.settings.min_free_bytes
         if target is None or self.capped or disk_low or not self._window_open():
             return None
         # Fill the window, but not behind where the TV plays.
         return at if at is not None and at >= self.play_pos else target
+
+    def _growth_due(self) -> bool:
+        """Watched to the end of what is recorded: time to ask for more?"""
+        return (
+            self.kind == "timeshift"
+            and (bool(self.readers) or time.time() - self.last_read < GROWTH_CHECK_SECONDS)
+            and self._without_growth < GROWTH_CHECKS_WITHOUT
+            and time.time() - self._size_checked >= GROWTH_CHECK_SECONDS
+        )
+
+    async def check_growth(self, timeout: float = 20) -> None:
+        """Ask the provider at once whether a catch-up programme has grown,
+        for a TV asking for bytes past the end we know."""
+        if self.kind != "timeshift" or self.size is None:
+            return
+        done = self.growth_checks
+        self._growth_asked = True
+        self._without_growth = 0
+        self._want_foreground = self.cache.connection.holder is not self
+        self._replan()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while self.growth_checks == done and not self.error and self.current and loop.time() < deadline:
+            await self._changed.wait(1)
+        self._growth_asked = False
 
     def _idle_state(self) -> str:
         if self.complete:
@@ -436,6 +484,12 @@ class VodFile:
                 if self.stale:
                     # The file changed; the next request starts a fresh copy.
                     return
+                if self.size is not None and target >= self.size:
+                    # Asking for more of a catch-up programme failed; what
+                    # is on disk is still good.
+                    log.info("%s: could not ask for more (%s)", self.label, exc)
+                    self._growth_checked(grew=False)
+                    continue
                 failures += 1
                 self.last_error = str(exc) or type(exc).__name__
                 log.warning("%s: download failed (%s), attempt %d", self.label, self.last_error, failures)
@@ -451,8 +505,17 @@ class VodFile:
     async def _fetch(self, start: int) -> None:
         assert self._upstream_path is not None
         upstream = self.cache.upstream
+        growth_check = self.size is not None and start >= self.size
+        if growth_check:
+            self._growth_asked = False
+            self._size_checked = time.time()
         headers = dict(self._headers, Range=f"bytes={start}-")
         async with await upstream.get(upstream.url(self._upstream_path), headers) as resp:
+            if growth_check and resp.status != 206:
+                # Nothing past the end (416), or an answer that tells
+                # nothing, such as the whole file (200): keep the copy.
+                self._growth_checked(grew=False)
+                return
             if resp.status == 416:
                 self._mark_stale("provider rejected the byte range")
             if resp.status not in (200, 206):
@@ -463,18 +526,33 @@ class VodFile:
                 # downloading again from the start: relay instead.
                 if self.size is not None:
                     self._mark_stale("provider no longer serves byte ranges")
+                log.info("%s: the provider serves no byte ranges; relaying it instead", self.label)
                 self.uncacheable = True
                 self._ready.set()
                 return
             if self.size is None:
                 self._init_file(total, resp.headers.get("Content-Type"))
+            elif total > self.size and self.kind == "timeshift":
+                # A programme still on air grows while it is recorded.
+                self._grow(total)
+            elif growth_check and total == self.size:
+                self._growth_checked(grew=False)
+                return
             elif total != self.size:
                 self._mark_stale(f"size changed from {self.size} to {total}")
             pos = offset
             self.write_pos = pos
             self.state = "downloading"
             log.info("%s: downloading from %d", self.label, pos)
+            clock = TsClock() if self.kind == "timeshift" and not self.measured_rate else None
+            sampled = 0
             async for chunk in resp.content.iter_chunked(CHUNK):
+                if clock is not None:
+                    clock.feed(chunk)
+                    sampled += len(chunk)
+                    if clock.seconds >= RATE_SAMPLE_SECONDS:
+                        self.measured_rate = sampled / clock.seconds
+                        clock = None
                 pwrite_all(self._open(), chunk, pos)
                 self.ranges.add(pos, pos + len(chunk))
                 pos += len(chunk)
@@ -550,6 +628,18 @@ class VodFile:
         finally:
             os.close(fd)
 
+    def _grow(self, size: int) -> None:
+        log.info("%s: grew from %d to %d bytes", self.label, self.size, size)
+        os.ftruncate(self._open(), size)
+        self.size = size
+        self._save_meta()
+        self._growth_checked(grew=True)
+
+    def _growth_checked(self, *, grew: bool) -> None:
+        self._without_growth = 0 if grew else self._without_growth + 1
+        self.growth_checks += 1
+        self._changed.notify()
+
     def _init_file(self, size: int, content_type: str | None) -> None:
         self.size = size
         if content_type and "html" not in content_type and "json" not in content_type:
@@ -582,6 +672,7 @@ class VodFile:
             "ranges": self.ranges.to_list(),
             "play_pos": self.play_pos,
             "last_read": self.last_read,
+            "measured_rate": self.measured_rate,
         }
         tmp = self.meta_path.with_suffix(".tmp")
         try:
@@ -607,6 +698,7 @@ class VodFile:
                 return None
             vf.ranges = RangeSet(meta["ranges"])
             vf.play_pos = int(meta.get("play_pos", 0))
+            vf.measured_rate = meta.get("measured_rate")
             vf.last_read = float(meta.get("last_read", time.time()))
             vf.state = "complete" if vf.complete else "stopped"
             return vf

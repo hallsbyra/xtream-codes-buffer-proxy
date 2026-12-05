@@ -27,7 +27,7 @@ from .connection import ProviderConnection
 from .live import LiveManager
 from .tunables import Tunables
 from .upstream import API_TIMEOUT, CHUNK, Upstream, UpstreamError, forward_headers
-from .vod import NotCacheable, VodCache
+from .vod import NotCacheable, VodCache, VodFile
 from .vpn import VpnMonitor
 
 log = logging.getLogger(__name__)
@@ -195,6 +195,17 @@ def _keepalive(request: web.Request) -> None:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 8)
 
 
+async def _prepare(resp: web.StreamResponse, request: web.Request) -> bool:
+    """Send the response headers; False when the player hung up first, as it
+    does when it seeks or gives up while the provider is still answering.
+    Returning the response then lets aiohttp end the request quietly."""
+    try:
+        await resp.prepare(request)
+    except DISCONNECTS:
+        return False
+    return True
+
+
 def _proxy_origin(request: web.Request) -> tuple[str, str, int]:
     host = request.url.host or "localhost"
     port = request.url.port or 80
@@ -303,21 +314,31 @@ async def vod(request: web.Request) -> web.StreamResponse:
         return await relay(request)
     if busy := _busy(request, f"{kind} {stream_id}"):
         return busy
-    cache = request.app[VOD]
-    vf = cache.get(kind, stream_id, ext)
+    vf = request.app[VOD].get(kind, stream_id, ext)
     _learn_duration(request, vf)
+    return await _serve_cached(request, vf)
+
+
+async def _serve_cached(request: web.Request, vf: VodFile) -> web.StreamResponse:
+    """Answer from the title's file on disk, downloading as the TV reads."""
     vf.request(request.path_qs, forward_headers(request.headers))
     try:
         await vf.wait_ready()
     except NotCacheable:
-        return await relay(request, content=f"{kind} {stream_id}")
+        return await relay(request, content=vf.label)
     except UpstreamError as exc:
         return web.Response(status=exc.status, text=str(exc))
     assert vf.size is not None
     try:
         byte_range = parse_range(request.headers.get("Range"), vf.size)
     except ValueError:
-        return web.Response(status=416, headers={"Content-Range": f"bytes */{vf.size}"})
+        # Past the end we know: a catch-up programme still on air may have
+        # grown since.
+        await vf.check_growth()
+        try:
+            byte_range = parse_range(request.headers.get("Range"), vf.size)
+        except ValueError:
+            return web.Response(status=416, headers={"Content-Range": f"bytes */{vf.size}"})
     start, end = byte_range or (0, vf.size - 1)
     headers = {
         "Content-Type": vf.content_type,
@@ -328,8 +349,7 @@ async def vod(request: web.Request) -> web.StreamResponse:
         headers["Content-Range"] = f"bytes {start}-{end}/{vf.size}"
     resp = web.StreamResponse(status=206 if byte_range else 200, headers=headers)
     _keepalive(request)
-    await resp.prepare(request)
-    if request.method == "HEAD":
+    if not await _prepare(resp, request) or request.method == "HEAD":
         return resp
     reader = vf.open_reader(peer_of(request), start)
     try:
@@ -387,6 +407,58 @@ def _learn_duration(request: web.Request, vf) -> None:
     task.add_done_callback(_background.discard)
 
 
+# --- catch-up -----------------------------------------------------------------------------
+
+# The programme's start as Xtream URLs give it, in the provider's local time.
+TIMESHIFT_START = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2})[:_ ]([0-9]{2})-([0-9]{2})")
+
+
+def _number(text: str) -> bool:
+    """Only 0-9: str.isdigit() also takes digits such as "²" that int() refuses."""
+    return text.isascii() and text.isdecimal()
+
+
+def timeshift_id(stream: str, start: str, minutes: str) -> str | None:
+    """Cache id of a catch-up programme, safe as a file name, or None when
+    the request does not look like one the cache understands."""
+    match = TIMESHIFT_START.fullmatch(start)
+    if not (_number(stream) and _number(minutes) and int(minutes) > 0 and match):
+        return None
+    return f"{stream}_{match[1]}_{match[2]}-{match[3]}_{int(minutes)}"
+
+
+def timeshift_parts(cache_id: str) -> tuple[str, str, int]:
+    """(channel, start as "YYYY-MM-DD HH:MM", minutes) of a catch-up cache id."""
+    channel, day, clock, minutes = cache_id.split("_")
+    return channel, f"{day} {clock.replace('-', ':')}", int(minutes)
+
+
+async def timeshift(request: web.Request) -> web.StreamResponse:
+    """A catch-up programme is a recording with a known length, which the
+    provider serves in byte ranges like a movie: cache it the same way. Both
+    URL forms come here: /timeshift/{user}/{password}/{minutes}/{start}/{id}.ts
+    and /streaming/timeshift.php?stream=&start=&duration=."""
+    if blocked := _unavailable(request):
+        return blocked
+    if "name" in request.match_info:
+        stream, ext = _split_name(request.match_info["name"])
+        start, minutes = request.match_info["start"], request.match_info["duration"]
+    else:
+        query = request.query
+        stream, start, minutes = query.get("stream", ""), query.get("start", ""), query.get("duration", "")
+        ext = query.get("extension", "ts")
+    cache_id = timeshift_id(stream, start, minutes)
+    if cache_id is None or ext != "ts":
+        return await relay(request)
+    label = f"timeshift {cache_id}"
+    log.info("%s: asked for by %s, range %s", label, peer_of(request), request.headers.get("Range", "none"))
+    if busy := _busy(request, label):
+        return busy
+    vf = request.app[VOD].get("timeshift", cache_id, ext)
+    vf.duration = int(minutes) * 60
+    return await _serve_cached(request, vf)
+
+
 # --- live ---------------------------------------------------------------------------------
 
 
@@ -401,6 +473,9 @@ async def live(request: web.Request) -> web.StreamResponse:
         return blocked
     stream_id, ext = _split_name(request.match_info["name"])
     if stream_id.isdigit() and ext == "m3u8":
+        if request.query:
+            # Some players ask for catch-up this way; show what they send.
+            _log_change(request, f"live {stream_id}: HLS asked for with parameters {', '.join(sorted(request.query))}")
         # HLS is relayed unbuffered; remember the channel for the status page.
         request.app[HLS][peer_of(request)] = (stream_id, time.time())
         return await relay(request, content=_hls_content(stream_id))
@@ -422,8 +497,7 @@ async def live(request: web.Request) -> web.StreamResponse:
             return web.Response(status=error.status, text=str(error))
         resp = web.StreamResponse(headers={"Content-Type": "video/mp2t"})
         _keepalive(request)
-        await resp.prepare(request)
-        if request.method == "HEAD":
+        if not await _prepare(resp, request) or request.method == "HEAD":
             return resp
         with contextlib.suppress(OSError, *DISCONNECTS):
             while True:
@@ -580,8 +654,7 @@ async def relay(
         if up.content_length is not None and "Content-Encoding" not in up.headers:
             headers["Content-Length"] = str(up.content_length)
         resp = web.StreamResponse(status=up.status, headers=headers)
-        await resp.prepare(request)
-        if request.method != "HEAD":
+        if await _prepare(resp, request) and request.method != "HEAD":
             try:
                 async for chunk in up.content.iter_chunked(CHUNK):
                     await resp.write(chunk)
@@ -617,7 +690,40 @@ async def relay_token(request: web.Request) -> web.StreamResponse:
 async def fallback(request: web.Request) -> web.StreamResponse:
     if request.path in xtream.API_PATHS:
         return await api(request)
+    if request.path.endswith("/timeshift.php"):
+        return await timeshift(request)
+    if not request.path.lower().endswith(IMAGE_SUFFIXES):
+        _log_change(request, f"relaying {_path_shape(request)}")
     return await relay(request)
+
+
+_last_logged: dict[str, str] = {}
+
+
+def _log_change(request: web.Request, message: str) -> None:
+    """Log what a device asks for when it differs from what it asked for last,
+    not on every playlist reload or segment."""
+    peer = peer_of(request)
+    if _last_logged.get(peer) != message:
+        _last_logged[peer] = message
+        log.info("%s (from %s)", message, peer)
+
+
+# Path segments that name a kind of request rather than credentials.
+KNOWN_SEGMENTS = frozenset({"timeshift", "streaming", "hls", "play", "live", "movie", "series", "images"})
+
+
+def _path_shape(request: web.Request) -> str:
+    """What a request looks like, without the credentials its path or query
+    may hold: known words, * for anything else, and the query's names."""
+    segments = request.path.strip("/").split("/")
+    shape = "/" + "/".join(s if s in KNOWN_SEGMENTS else "*" for s in segments)
+    suffix = segments[-1].rpartition(".")[2] if "." in segments[-1] else ""
+    if suffix.isalnum() and len(suffix) <= 4:
+        shape += f".{suffix}"
+    if request.query:
+        shape += "?" + "&".join(sorted(request.query))
+    return shape
 
 
 # --- status page -------------------------------------------------------------------------------
@@ -660,13 +766,17 @@ async def status(request: web.Request) -> web.Response:
     vod_items = []
     for vf in sorted(cache.files.values(), key=lambda v: v.last_read, reverse=True):
         entry = catalog.get(vf.kind, vf.stream_id)
+        name = entry.name
+        if vf.kind == "timeshift":
+            channel, start, _ = timeshift_parts(vf.stream_id)
+            name = f"{catalog.get('live', channel).name or f'Channel {channel}'} · {start}"
         byte_rate = vf.byte_rate
         rate = vf.rate.rate()
         vod_items.append({
             "key": vf.key,
             "kind": vf.kind,
             "id": vf.stream_id,
-            "name": entry.name,
+            "name": name,
             "duration": vf.duration,
             "duration_known": bool(vf.duration),
             "state": vf.state,
@@ -682,6 +792,7 @@ async def status(request: web.Request) -> web.Response:
             "ranges": vf.ranges.to_list(),
             "play_pos": vf.play_pos,
             "play_seconds": vf.play_pos / byte_rate,
+            "file_seconds": vf.size / byte_rate if vf.size else None,
             "ahead_seconds": vf.ahead_bytes / byte_rate,
             "ahead_bytes": vf.ahead_bytes,
             "rest_downloaded": vf.size is not None and vf.play_pos + vf.ahead_bytes >= vf.size,
@@ -702,7 +813,7 @@ async def status(request: web.Request) -> web.Response:
     viewer = app[CONNECTION].snapshot()
     kind, _, rest = (viewer["content"] or "").partition(" ")
     if kind == "timeshift":
-        viewer["name"] = catalog.get("live", rest.split(" ")[0]).name
+        viewer["name"] = catalog.get("live", re.split("[ _]", rest)[0]).name
 
     try:
         free = shutil.disk_usage(cache.dir).free
@@ -820,6 +931,7 @@ def create_app(settings: Settings) -> web.Application:
     app.router.add_post("/_proxy/settings", update_settings)
     app.router.add_get("/_relay/{token}", relay_token)
     app.router.add_get(r"/{kind:movie|series}/{user}/{password}/{name}", vod)
+    app.router.add_get("/timeshift/{user}/{password}/{duration}/{start}/{name}", timeshift)
     app.router.add_get("/live/{user}/{password}/{name}", live)
     app.router.add_get("/{user}/{password}/{name}", short_live)
     app.router.add_route("*", "/{tail:.*}", fallback)

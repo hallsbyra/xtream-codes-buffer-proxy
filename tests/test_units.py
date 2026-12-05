@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from conftest import ts_packets
-from xcbuffer.app import parse_range
+from xcbuffer.app import _path_shape, parse_range, timeshift_id, timeshift_parts
 from xcbuffer.connection import ProviderConnection, Revoked
 from xcbuffer.live import TsClock
 from xcbuffer.rangeset import RangeSet
@@ -223,3 +223,26 @@ def test_catalog_is_saved_only_when_it_changes(tmp_path):
     assert not catalog.path.exists()
     catalog.harvest("get_live_streams", [{"stream_id": 5, "name": "Kanal 5 HD"}])
     assert catalog.path.exists()
+
+
+def test_timeshift_id_is_a_file_name_and_parses_back():
+    cache_id = timeshift_id("26592", "2026-12-04:16-00", "120")
+    assert cache_id == "26592_2026-12-04_16-00_120"
+    assert timeshift_parts(cache_id) == ("26592", "2026-12-04 16:00", 120)
+    assert timeshift_id("26592", "2026-12-04 16-00", "120") == cache_id
+    for bad in (
+        ("x", "2026-12-04:16-00", "120"),
+        ("1", "../../etc", "120"),
+        ("1", "2026-12-04:16-00", "0"),
+        ("1", "2026-12-04:16-00", "²"),
+        ("²", "2026-12-04:16-00", "120"),
+        ("1", "٢٠٢٦-12-04:16-00", "120"),
+    ):
+        assert timeshift_id(*bad) is None
+
+
+def test_path_shape_hides_credentials():
+    request = SimpleNamespace(path="/play/secretuser/secretpass/123.m3u8", query={"token": "abc", "utc": "1"})
+    shape = _path_shape(request)
+    assert shape == "/play/*/*/*.m3u8?token&utc"
+    assert "secret" not in shape and "abc" not in shape

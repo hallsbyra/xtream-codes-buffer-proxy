@@ -50,6 +50,12 @@ class FakeProvider:
         self.app.router.add_get("/movie/{user}/{password}/{name}", self.movie)
         self.app.router.add_get("/live/{user}/{password}/{name}", self.live)
         self.app.router.add_get("/hls/{token}/{name}", self.hls_segment)
+        self.app.router.add_get("/timeshift/{user}/{password}/{duration}/{start}/{name}", self.timeshift)
+        self.app.router.add_get("/streaming/timeshift.php", self.timeshift)
+        self.app.router.add_get("/play/timeshift.php", self.timeshift_edge)
+        # The recorded programme, about 178 s at 47 kB/s; a test may make it
+        # grow as if still on air.
+        self.programme = ts_packets(0, 44_620)
         self.origin = ""
 
     async def player_api(self, request: web.Request) -> web.Response:
@@ -81,23 +87,36 @@ class FakeProvider:
     async def movie(self, request: web.Request) -> web.StreamResponse:
         if request.match_info["name"].startswith("404"):
             raise web.HTTPNotFound()
+        return await self._serve_file(request, MOVIE, "video/mp4")
+
+    async def timeshift(self, request: web.Request) -> web.Response:
+        """Real providers send catch-up on to a stream server with a token."""
+        raise web.HTTPFound(f"/play/timeshift.php?token={len(self.stream_requests)}")
+
+    async def timeshift_edge(self, request: web.Request) -> web.StreamResponse:
+        return await self._serve_file(request, self.programme, "video/mp2t")
+
+    async def _serve_file(self, request: web.Request, body: bytes, content_type: str) -> web.StreamResponse:
         await asyncio.sleep(0.05)
+        size = len(body)
+        start = 0
+        rng = request.headers.get("Range")
+        if rng:
+            start = int(rng.split("=")[1].split("-")[0])
+            if start >= size:
+                return web.Response(status=416, headers={"Content-Range": f"bytes */{size}"})
         self._enter(request)
         try:
-            size = len(MOVIE)
-            start = 0
-            rng = request.headers.get("Range")
             if rng:
-                start = int(rng.split("=")[1].split("-")[0])
                 resp = web.StreamResponse(status=206, headers={
                     "Content-Range": f"bytes {start}-{size - 1}/{size}",
-                    "Content-Length": str(size - start), "Content-Type": "video/mp4"})
+                    "Content-Length": str(size - start), "Content-Type": content_type})
             else:
-                resp = web.StreamResponse(headers={"Content-Length": str(size), "Content-Type": "video/mp4"})
+                resp = web.StreamResponse(headers={"Content-Length": str(size), "Content-Type": content_type})
             await resp.prepare(request)
             pos = start
             while pos < size:
-                await resp.write(MOVIE[pos:pos + 256 * 1024])
+                await resp.write(body[pos:pos + 256 * 1024])
                 pos += 256 * 1024
                 if self.movie_delay:
                     await asyncio.sleep(self.movie_delay)
