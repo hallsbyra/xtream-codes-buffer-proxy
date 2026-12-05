@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import replace
+from datetime import datetime
 
 import pytest
 from aiohttp import web
@@ -12,6 +13,10 @@ from xcbuffer.config import Settings
 
 MOVIE = bytes((i * 7 + i // 251) % 256 for i in range(24 * 1024 * 1024))
 TS_PACKET = 188
+# The catch-up archive: one file per minute from here, joined end to end.
+ARCHIVE_START = datetime(2026, 10, 26, 15, 0)
+# About 45 s of playback at 47 kB/s; a multiple of 10 keeps the PCR running on.
+MINUTE_PACKETS = 11_160
 
 
 def ts_packets(start_pcr_seconds: float, count: int) -> bytes:
@@ -53,9 +58,14 @@ class FakeProvider:
         self.app.router.add_get("/timeshift/{user}/{password}/{duration}/{start}/{name}", self.timeshift)
         self.app.router.add_get("/streaming/timeshift.php", self.timeshift)
         self.app.router.add_get("/play/timeshift.php", self.timeshift_edge)
-        # The recorded programme, about 178 s at 47 kB/s; a test may make it
-        # grow as if still on air.
-        self.programme = ts_packets(0, 44_620)
+        self.archive = [ts_packets(i * MINUTE_PACKETS * 0.004, MINUTE_PACKETS) for i in range(10)]
+        # (first minute, minutes, Range) of every catch-up request
+        self.timeshift_requests: list[tuple[int, int, str]] = []
+        # Catch-up of this many minutes is refused with this status, this
+        # many times (None: always)
+        self.refuse_minutes: int | None = None
+        self.refuse_status = 404
+        self.refuse_times: int | None = None
         self.origin = ""
 
     async def player_api(self, request: web.Request) -> web.Response:
@@ -89,12 +99,31 @@ class FakeProvider:
             raise web.HTTPNotFound()
         return await self._serve_file(request, MOVIE, "video/mp4")
 
+    @property
+    def programme(self) -> bytes:
+        """What the tests' usual catch-up URL asks for: 15:00, 4 minutes."""
+        return self.window(0, 4)
+
+    def window(self, first: int, minutes: int) -> bytes:
+        return b"".join(self.archive[first:first + minutes])
+
     async def timeshift(self, request: web.Request) -> web.Response:
         """Real providers send catch-up on to a stream server with a token."""
-        raise web.HTTPFound(f"/play/timeshift.php?token={len(self.stream_requests)}")
+        if "name" in request.match_info:
+            start, minutes = request.match_info["start"], int(request.match_info["duration"])
+        else:
+            start, minutes = request.query["start"], int(request.query["duration"])
+        first = int((datetime.strptime(start, "%Y-%m-%d:%H-%M") - ARCHIVE_START).total_seconds() // 60)
+        self.timeshift_requests.append((first, minutes, request.headers.get("Range", "")))
+        if minutes == self.refuse_minutes and self.refuse_times != 0:
+            if self.refuse_times is not None:
+                self.refuse_times -= 1
+            return web.Response(status=self.refuse_status)
+        raise web.HTTPFound(f"/play/timeshift.php?first={first}&minutes={minutes}&token={len(self.stream_requests)}")
 
     async def timeshift_edge(self, request: web.Request) -> web.StreamResponse:
-        return await self._serve_file(request, self.programme, "video/mp2t")
+        window = self.window(int(request.query["first"]), int(request.query["minutes"]))
+        return await self._serve_file(request, window, "video/mp2t")
 
     async def _serve_file(self, request: web.Request, body: bytes, content_type: str) -> web.StreamResponse:
         await asyncio.sleep(0.05)

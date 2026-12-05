@@ -490,8 +490,121 @@ async def test_catch_up_is_cached_like_a_movie(provider, settings, make_proxy):
 def more_programme(provider, seconds: int) -> bytes:
     """Make the provider's catch-up programme grow as if still on air."""
     recorded = provider.programme
-    provider.programme = recorded + ts_packets(len(recorded) // 188 * 0.004, seconds * 250)
+    provider.archive[3] += ts_packets(len(recorded) // 188 * 0.004, seconds * 250)
     return recorded
+
+
+def catchup(start: str, minutes: int = 4) -> str:
+    return f"/timeshift/user/pass/{minutes}/2026-10-26:{start}/5.ts"
+
+
+def other_requests(provider, *, besides: tuple[int, int]) -> list:
+    """Catch-up requests for anything but one programme, whose own requests
+    include checks for growth that come when they come."""
+    return [r for r in provider.timeshift_requests if r[:2] != besides]
+
+
+async def test_skipping_back_plays_on_from_the_copy(provider, settings, make_proxy):
+    client = await make_proxy(settings)
+    assert await (await client.get(CATCHUP_URL)).read() == provider.programme
+    # From 15:01 to where the copy ends: the TV asked for the same length,
+    # so it would end a minute after the programme.
+    later = provider.window(1, 3)
+    # Skipping back, the TV asks for the programme from 15:01, reads its
+    # end and opens it again.
+    first = await client.get(catchup("15-01"))
+    assert int(first.headers["Content-Length"]) == len(later)
+    assert await first.content.readexactly(1000) == later[:1000]
+    first.close()
+    tail = await client.get(catchup("15-01"), headers={"Range": f"bytes={len(later) - 2_000_000}-"})
+    assert tail.headers["Content-Range"] == f"bytes {len(later) - 2_000_000}-{len(later) - 1}/{len(later)}"
+    assert await tail.read() == later[-2_000_000:]
+    assert await (await client.get(catchup("15-01"))).read() == later
+    # One question where 15:01 starts; nothing downloaded again.
+    assert other_requests(provider, besides=(0, 4)) == [(0, 1, "bytes=0-0")]
+    s = await status(client)
+    assert len(s["vod"]) == 1
+    assert s["viewer"]["content"] == "timeshift 5_2026-10-26_15-00_4"
+    # The answer is kept with the copy.
+    await client.close()
+    client = await make_proxy(settings)
+    assert await (await client.get(catchup("15-01"))).read() == later
+    assert other_requests(provider, besides=(0, 4)) == [(0, 1, "bytes=0-0")]
+
+
+async def test_skipping_far_ahead_seeks_in_the_copy(provider, settings, make_proxy):
+    provider.movie_delay = 0.05
+    client = await make_proxy(settings)
+    tv = await client.get(CATCHUP_URL)
+    await tv.content.readexactly(1000)
+    tv.close()
+    # Minute 3 has not been downloaded yet: the copy's download moves there.
+    assert await (await client.get(catchup("15-03"))).read() == provider.window(3, 1)
+    assert not [r for r in provider.timeshift_requests if r[0] == 3]
+    assert len((await status(client))["vod"]) == 1
+    assert provider.max_open_streams == 1
+
+
+async def test_starting_before_the_copy_is_a_copy_of_its_own(provider, settings, make_proxy):
+    client = await make_proxy(settings)
+    await (await client.get(catchup("15-02"))).read()
+    assert await (await client.get(catchup("15-01"))).read() == provider.window(1, 4)
+    assert len((await status(client))["vod"]) == 2
+
+
+async def test_quick_skips_share_the_copy(provider, settings, make_proxy):
+    provider.movie_delay = 0.05
+    client = await make_proxy(settings)
+    tv = await client.get(CATCHUP_URL)
+    await tv.content.readexactly(1000)
+    tv.close()
+    await asyncio.sleep(0.3)
+    # A second skip comes while the copy asks where the first one starts.
+    first = asyncio.ensure_future(client.get(catchup("15-01")))
+    await asyncio.sleep(0.02)
+    second = await client.get(catchup("15-02"))
+    first = await first
+    assert (first.status, second.status) == (200, 200)
+    assert await second.content.readexactly(1000) == provider.window(2, 2)[:1000]
+    first.close()
+    second.close()
+    assert len((await status(client))["vod"]) == 1
+
+
+async def test_a_busy_answer_is_asked_again(provider, settings, make_proxy, monkeypatch):
+    monkeypatch.setattr(vod_module, "OFFSET_RETRY_SECONDS", 0.01)
+    provider.refuse_minutes, provider.refuse_status, provider.refuse_times = 1, 503, 1
+    client = await make_proxy(settings)
+    await (await client.get(CATCHUP_URL)).read()
+    # Busy once, right after the stream closed: asked again at once.
+    assert await (await client.get(catchup("15-01"))).read() == provider.window(1, 3)
+    assert len((await status(client))["vod"]) == 1
+    provider.refuse_minutes, provider.refuse_times = 2, 2
+    # Busy for longer: a copy of its own for now.
+    assert await (await client.get(catchup("15-02"))).read() == provider.window(2, 4)
+    # Back to the first copy and skip again: asked again, served from it.
+    await (await client.get(CATCHUP_URL, headers={"Range": "bytes=0-999"})).read()
+    assert await (await client.get(catchup("15-02"))).read() == provider.window(2, 2)
+    assert [r for r in provider.timeshift_requests if r[1] == 1] == [(0, 1, "bytes=0-0")] * 2
+    assert [r for r in provider.timeshift_requests if r[1] == 2] == [(0, 2, "bytes=0-0")] * 3
+
+
+async def test_another_length_is_a_copy_of_its_own(provider, settings, make_proxy):
+    client = await make_proxy(settings)
+    await (await client.get(CATCHUP_URL)).read()
+    assert await (await client.get(catchup("15-02", 2))).read() == provider.window(2, 2)
+    assert len((await status(client))["vod"]) == 2
+
+
+async def test_no_usable_offset_means_a_copy_of_its_own(provider, settings, make_proxy):
+    provider.refuse_minutes = 1
+    client = await make_proxy(settings)
+    await (await client.get(CATCHUP_URL)).read()
+    assert await (await client.get(catchup("15-01"))).read() == provider.window(1, 4)
+    assert len((await status(client))["vod"]) == 2
+    # Not asked again for that minute.
+    await (await client.get(catchup("15-01"))).read()
+    assert [r for r in provider.timeshift_requests if r[1] == 1] == [(0, 1, "bytes=0-0")]
 
 
 async def test_catch_up_still_on_air_grows_while_watched(provider, settings, make_proxy, monkeypatch):

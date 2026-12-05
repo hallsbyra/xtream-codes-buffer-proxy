@@ -48,8 +48,10 @@ CRITICAL_FREE_BYTES = 512 * 1024 * 1024
 FATAL_STATUSES = {400, 401, 404, 410, 416}
 # Container headers and indexes live at the start or end of the file; keep them.
 KEEP_EDGE_BYTES = 16 * 1024 * 1024
-# Keep this much playback behind the viewer for short rewinds.
+# Keep this much playback behind the viewer for short rewinds; more for
+# catch-up, where skipping back is how the TV moves around a programme.
 KEEP_BEHIND_SECONDS = 5 * 60
+TIMESHIFT_KEEP_BEHIND_SECONDS = 30 * 60
 # A full buffer starts downloading again when it has drained to this share.
 REFILL_AT = 0.8
 # The buffer is never cut below this by the cache size.
@@ -66,6 +68,11 @@ GROWTH_CHECKS_WITHOUT = 3
 # Playback time a catch-up programme's bitrate is measured over: its length
 # in the URL is that of the whole programme, not of what is recorded yet.
 RATE_SAMPLE_SECONDS = 20
+# How long a request waits for the provider to say where a minute starts.
+OFFSET_TIMEOUT = 20
+OFFSET_ATTEMPTS = 2
+OFFSET_RETRY_SECONDS = 1
+TS_PACKET = 188
 
 
 def plausible_seconds(duration: float | None, size: int | None) -> float | None:
@@ -139,6 +146,11 @@ class VodFile:
         self._without_growth = 0
         self.growth_checks = 0
         self._growth_asked = False
+        # Catch-up: byte offset where each minute after the start begins
+        # (None: the provider gave no usable answer), and the questions
+        # waiting for the provider connection.
+        self.offsets: dict[int, int | None] = {}
+        self._offset_asks: dict[int, tuple[str, dict[str, str], asyncio.Future]] = {}
         self.write_pos: int | None = None
         self.rate = RateMeter()
         # Provider path including credentials; kept in memory only.
@@ -201,6 +213,10 @@ class VodFile:
         return FALLBACK_BYTE_RATE
 
     @property
+    def keep_behind_seconds(self) -> int:
+        return TIMESHIFT_KEEP_BEHIND_SECONDS if self.kind == "timeshift" else KEEP_BEHIND_SECONDS
+
+    @property
     def ahead_bytes(self) -> int:
         return self.ranges.covered_from(self.play_pos)
 
@@ -212,7 +228,7 @@ class VodFile:
         wanted = int(self.cache.tunables.buffer_seconds * self.byte_rate)
         room = (
             self.cache.settings.vod_cache_bytes
-            - int(KEEP_BEHIND_SECONDS * self.byte_rate)
+            - int(self.keep_behind_seconds * self.byte_rate)
             - 2 * KEEP_EDGE_BYTES
         )
         return min(wanted, max(room, int(MIN_WINDOW_SECONDS * self.byte_rate)))
@@ -303,6 +319,74 @@ class VodFile:
         while self.growth_checks == done and not self.error and self.current and loop.time() < deadline:
             await self._changed.wait(1)
         self._growth_asked = False
+
+    async def offset_of(self, minutes: int, upstream_path: str, headers: dict[str, str]) -> int | None:
+        """Where the catch-up programme reaches the given number of minutes
+        past its start. The provider joins archive minutes end to end, so
+        that is the size of the programme that long, which upstream_path
+        asks for. Asked once per minute, on this copy's provider connection;
+        None when the provider gives no plausible answer."""
+        if minutes in self.offsets:
+            return self.offsets[minutes]
+        ask = self._offset_asks.get(minutes)
+        if ask is None:
+            ask = self._offset_asks[minutes] = (upstream_path, headers, asyncio.get_running_loop().create_future())
+            self._replan()
+        try:
+            return await asyncio.wait_for(asyncio.shield(ask[2]), OFFSET_TIMEOUT)
+        except TimeoutError:
+            return None
+
+    async def _ask_offset(self, minutes: int) -> None:
+        upstream_path, headers, _ = self._offset_asks[minutes]
+        upstream = self.cache.upstream
+        total: int | None = None
+        for attempt in range(OFFSET_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(OFFSET_RETRY_SECONDS)
+            try:
+                async with await upstream.get(upstream.url(upstream_path), dict(headers, Range="bytes=0-0")) as resp:
+                    status = resp.status
+                    if status == 206:
+                        total = _parse_content_range(resp)[1]
+                    elif status == 200:
+                        total = resp.content_length
+            except (aiohttp.ClientError, TimeoutError, OSError, UpstreamError) as exc:
+                log.info("%s: could not ask where minute %d starts (%s)", self.label, minutes, exc)
+                continue
+            if status in (200, 206) or status in FATAL_STATUSES:
+                break
+            # Busy or failing for now, e.g. still counting the stream just
+            # closed, which one connection at a time makes likely.
+            log.info("%s: no answer where minute %d starts (%d)", self.label, minutes, status)
+        else:
+            # No answer about the file: ask again next time.
+            self._answer_offset(minutes, None)
+            return
+        offset = total if total is not None and self._plausible_offset(minutes, total) else None
+        log.info("%s: minute %d starts at %s (provider said %s)", self.label, minutes, offset, total)
+        self.offsets[minutes] = offset
+        self._save_meta()
+        self._answer_offset(minutes, offset)
+
+    def _plausible_offset(self, minutes: int, offset: int) -> bool:
+        """Whole TS packets, inside the file, and not far from where the
+        bitrate puts that minute."""
+        expected = minutes * 60 * self.byte_rate
+        return (
+            offset % TS_PACKET == 0
+            and 0 < offset < (self.size or 0)
+            and abs(offset - expected) <= expected / 2 + 8 * 1024 * 1024
+        )
+
+    def _answer_offset(self, minutes: int, offset: int | None) -> None:
+        ask = self._offset_asks.pop(minutes, None)
+        if ask and not ask[2].done():
+            ask[2].set_result(offset)
+
+    def _drop_offset_asks(self) -> None:
+        for minutes in list(self._offset_asks):
+            self._answer_offset(minutes, None)
 
     def _idle_state(self) -> str:
         if self.complete:
@@ -413,14 +497,17 @@ class VodFile:
         """Stop a download the decision no longer wants, e.g. for a reader that
         now waits elsewhere, without waiting for its next chunk."""
         pos = self.write_pos
-        if self._fetch_task and pos is not None and self._next_fetch(pos) != pos:
+        if self._fetch_task and pos is not None and (self._offset_asks or self._next_fetch(pos) != pos):
             self._fetch_task.cancel()
         self._kick()
 
     async def _run(self) -> None:
         connection = self.cache.connection
         while True:
-            if self._next_fetch() is None:
+            if self._offset_asks and not self.current:
+                # Asked for content that is no longer being watched.
+                self._drop_offset_asks()
+            if self._next_fetch() is None and not self._offset_asks:
                 self.state = self._idle_state()
                 if self.size is None:
                     # Nobody will fetch the headers now; let waiting requests go.
@@ -429,7 +516,7 @@ class VodFile:
                 try:
                     await asyncio.wait_for(self._wake.wait(), 60)
                 except TimeoutError:
-                    if self._next_fetch() is None:
+                    if self._next_fetch() is None and not self._offset_asks:
                         self.state = self._idle_state()
                         return
                 continue
@@ -473,7 +560,19 @@ class VodFile:
 
     async def _download_while_wanted(self) -> None:
         failures = 0
-        while not self._preempted and (target := self._next_fetch()) is not None:
+        while not self._preempted:
+            if self._offset_asks:
+                # No fetch runs now; _replan must not take the question
+                # for one and cut it short.
+                self.write_pos = None
+                # Cut short, the question stays asked: it is asked again
+                # when the connection is back, or dropped when the copy is
+                # no longer watched.
+                await self._interruptible(self._ask_offset(next(iter(self._offset_asks))))
+                continue
+            target = self._next_fetch()
+            if target is None:
+                return
             try:
                 if await self._interruptible(self._fetch(target)):
                     failures = 0
@@ -564,7 +663,7 @@ class VodFile:
                     self.trim_played()
                     self._save_meta()
                     self.cache.enforce_budget(self)
-                if self._next_fetch(pos) != pos:
+                if self._offset_asks or self._next_fetch(pos) != pos:
                     return
             if pos == offset:
                 raise UpstreamError(502, "provider sent no data")
@@ -586,7 +685,7 @@ class VodFile:
         if self.size is None or self._deleted:
             return
         positions = [r.pos for r in self.readers if r.probe_until is None] or [self.play_pos]
-        keep_from = min(positions) - int(KEEP_BEHIND_SECONDS * self.byte_rate)
+        keep_from = min(positions) - int(self.keep_behind_seconds * self.byte_rate)
         end = min(keep_from, self.size - KEEP_EDGE_BYTES)
         if end <= KEEP_EDGE_BYTES:
             return
@@ -673,6 +772,7 @@ class VodFile:
             "play_pos": self.play_pos,
             "last_read": self.last_read,
             "measured_rate": self.measured_rate,
+            "offsets": self.offsets,
         }
         tmp = self.meta_path.with_suffix(".tmp")
         try:
@@ -699,6 +799,7 @@ class VodFile:
             vf.ranges = RangeSet(meta["ranges"])
             vf.play_pos = int(meta.get("play_pos", 0))
             vf.measured_rate = meta.get("measured_rate")
+            vf.offsets = {int(k): v for k, v in meta.get("offsets", {}).items()}
             vf.last_read = float(meta.get("last_read", time.time()))
             vf.state = "complete" if vf.complete else "stopped"
             return vf
@@ -707,6 +808,7 @@ class VodFile:
 
     def delete(self) -> None:
         self._deleted = True
+        self._drop_offset_asks()
         # A reader still open must not find bytes here; a new copy of the
         # title may be written at the same path.
         self.ranges = RangeSet()

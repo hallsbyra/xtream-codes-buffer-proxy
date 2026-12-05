@@ -1,10 +1,12 @@
 import asyncio
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
+from aiohttp.test_utils import make_mocked_request
 
 from conftest import ts_packets
-from xcbuffer.app import _path_shape, parse_range, timeshift_id, timeshift_parts
+from xcbuffer.app import _path_shape, _timeshift_path, parse_range, timeshift_id, timeshift_parts
 from xcbuffer.connection import ProviderConnection, Revoked
 from xcbuffer.live import TsClock
 from xcbuffer.rangeset import RangeSet
@@ -246,3 +248,19 @@ def test_path_shape_hides_credentials():
     shape = _path_shape(request)
     assert shape == "/play/*/*/*.m3u8?token&utc"
     assert "secret" not in shape and "abc" not in shape
+
+
+def test_timeshift_path_keeps_the_credentials_as_sent():
+    start = datetime(2026, 12, 5, 14, 30)
+    path_form = make_mocked_request(
+        "GET", "/timeshift/a%40b/p%2Fq/45/2026-12-05:14-31/7.ts",
+        match_info={"user": "a@b", "password": "p/q", "duration": "45", "start": "2026-12-05:14-31", "name": "7.ts"},
+    )
+    assert _timeshift_path(path_form, start, 1) == "/timeshift/a%40b/p%2Fq/1/2026-12-05:14-30/7.ts"
+    query_form = make_mocked_request(
+        "GET", "/streaming/timeshift.php?username=a%40b&password=p%2526q%2B&stream=7&start=2026-12-05:14-31&duration=45"
+    )
+    # yarl writes %40 as @, the same in a query; a password's %25 stays.
+    assert _timeshift_path(query_form, start, 1) == (
+        "/streaming/timeshift.php?username=a@b&password=p%2526q%2B&stream=7&start=2026-12-05:14-30&duration=1"
+    )

@@ -14,6 +14,7 @@ import shutil
 import socket
 import time
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from importlib import resources
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
@@ -319,9 +320,13 @@ async def vod(request: web.Request) -> web.StreamResponse:
     return await _serve_cached(request, vf)
 
 
-async def _serve_cached(request: web.Request, vf: VodFile) -> web.StreamResponse:
-    """Answer from the title's file on disk, downloading as the TV reads."""
-    vf.request(request.path_qs, forward_headers(request.headers))
+async def _serve_cached(
+    request: web.Request, vf: VodFile, upstream_path: str | None = None, offset: int = 0
+) -> web.StreamResponse:
+    """Answer from the title's file on disk, downloading as the TV reads.
+    With an offset the TV gets the file from there on, as its own file: a
+    catch-up programme asked for with a later start."""
+    vf.request(upstream_path or request.path_qs, forward_headers(request.headers))
     try:
         await vf.wait_ready()
     except NotCacheable:
@@ -330,39 +335,41 @@ async def _serve_cached(request: web.Request, vf: VodFile) -> web.StreamResponse
         return web.Response(status=exc.status, text=str(exc))
     assert vf.size is not None
     try:
-        byte_range = parse_range(request.headers.get("Range"), vf.size)
+        byte_range = parse_range(request.headers.get("Range"), vf.size - offset)
     except ValueError:
         # Past the end we know: a catch-up programme still on air may have
         # grown since.
         await vf.check_growth()
         try:
-            byte_range = parse_range(request.headers.get("Range"), vf.size)
+            byte_range = parse_range(request.headers.get("Range"), vf.size - offset)
         except ValueError:
-            return web.Response(status=416, headers={"Content-Range": f"bytes */{vf.size}"})
-    start, end = byte_range or (0, vf.size - 1)
+            return web.Response(status=416, headers={"Content-Range": f"bytes */{vf.size - offset}"})
+    size = vf.size - offset
+    start, end = byte_range or (0, size - 1)
     headers = {
         "Content-Type": vf.content_type,
         "Accept-Ranges": "bytes",
         "Content-Length": str(end - start + 1),
     }
     if byte_range:
-        headers["Content-Range"] = f"bytes {start}-{end}/{vf.size}"
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
     resp = web.StreamResponse(status=206 if byte_range else 200, headers=headers)
     _keepalive(request)
     if not await _prepare(resp, request) or request.method == "HEAD":
         return resp
-    reader = vf.open_reader(peer_of(request), start)
+    last = end + offset
+    reader = vf.open_reader(peer_of(request), start + offset)
     try:
-        while reader.pos <= end:
+        while reader.pos <= last:
             available = await vf.wait_data(reader)
             if not available:
                 break
-            await resp.write(vf.read(reader, min(available, CHUNK, end + 1 - reader.pos)))
+            await resp.write(vf.read(reader, min(available, CHUNK, last + 1 - reader.pos)))
     except (UpstreamError, OSError, *DISCONNECTS):
         pass
     finally:
         vf.close_reader(reader)
-    if reader.pos <= end:
+    if reader.pos <= last:
         # Cut short: close the connection, or the player waits on a kept-alive
         # connection for the rest of a body that never comes.
         resp.force_close()
@@ -433,6 +440,55 @@ def timeshift_parts(cache_id: str) -> tuple[str, str, int]:
     return channel, f"{day} {clock.replace('-', ':')}", int(minutes)
 
 
+def _timeshift_start(cache_id: str) -> datetime:
+    return datetime.strptime(timeshift_parts(cache_id)[1], "%Y-%m-%d %H:%M")
+
+
+def _timeshift_path(request: web.Request, start: datetime, minutes: int) -> str:
+    """The TV's catch-up URL with another start and length, its credentials
+    kept as it sent them."""
+    when = start.strftime("%Y-%m-%d:%H-%M")
+    if "name" in request.match_info:
+        path, _, query = request.raw_path.partition("?")
+        # /timeshift/{user}/{password}/{minutes}/{start}/{name}
+        segments = path.split("/")
+        segments[-3], segments[-2] = str(minutes), when
+        return "/".join(segments) + (f"?{query}" if query else "")
+    # The raw query: decoding it and encoding it again can change a password.
+    items = [i for i in request.rel_url.raw_query_string.split("&") if i.split("=", 1)[0] not in ("start", "duration")]
+    items += [f"start={when}", f"duration={minutes}"]
+    return f"{request.raw_path.partition('?')[0]}?{'&'.join(items)}"
+
+
+def _containing_copy(cache: VodCache, cache_id: str) -> tuple[VodFile, int] | None:
+    """A cached copy of the same channel's catch-up that already holds this
+    programme's start, and how many minutes in. To skip back, or far ahead,
+    the TV asks for the programme again with a later start minute; the
+    provider joins archive minutes end to end, so that is the same bytes
+    from an offset on. The copy being watched comes first, then the one read
+    last."""
+    channel, _, minutes = timeshift_parts(cache_id)
+    start = _timeshift_start(cache_id)
+    found: list[tuple[bool, float, VodFile, int]] = []
+    for vf in cache.files.values():
+        if vf.kind != "timeshift" or vf.stream_id == cache_id or vf.size is None or vf.stale or vf.uncacheable:
+            continue
+        other_channel, _, other_minutes = timeshift_parts(vf.stream_id)
+        into = (start - _timeshift_start(vf.stream_id)).total_seconds() / 60
+        # The same length: another programme that starts inside the copy
+        # would be cut short where the copy ends.
+        if other_channel != channel or not 0 <= into < other_minutes or minutes != other_minutes:
+            continue
+        if into and vf.offsets.get(int(into), 0) is None:
+            # The provider gave no usable offset for that minute before.
+            continue
+        found.append((vf.current, vf.last_read, vf, int(into)))
+    if not found:
+        return None
+    _, _, vf, into = max(found, key=lambda f: f[:2])
+    return vf, into
+
+
 async def timeshift(request: web.Request) -> web.StreamResponse:
     """A catch-up programme is a recording with a known length, which the
     provider serves in byte ranges like a movie: cache it the same way. Both
@@ -452,9 +508,28 @@ async def timeshift(request: web.Request) -> web.StreamResponse:
         return await relay(request)
     label = f"timeshift {cache_id}"
     log.info("%s: asked for by %s, range %s", label, peer_of(request), request.headers.get("Range", "none"))
+    cache = request.app[VOD]
+    own = cache.files.get(f"timeshift_{cache_id}")
+    found = _containing_copy(cache, cache_id)
+    if found and (own is None or found[0].current):
+        vf, into = found
+        if busy := _busy(request, vf.label):
+            return busy
+        start, length = _timeshift_start(vf.stream_id), timeshift_parts(vf.stream_id)[2]
+        # The copy's own URL: requests below must not point its downloader
+        # at the later programme, whose bytes sit elsewhere in the file.
+        upstream_path = _timeshift_path(request, start, length)
+        headers = forward_headers(request.headers)
+        offset = 0
+        if into:
+            vf.request(upstream_path, headers)
+            offset = await vf.offset_of(into, _timeshift_path(request, start, into), headers)
+        if offset is not None:
+            log.info("%s: served from %s, %d minutes in", label, vf.label, into)
+            return await _serve_cached(request, vf, upstream_path, offset)
     if busy := _busy(request, label):
         return busy
-    vf = request.app[VOD].get("timeshift", cache_id, ext)
+    vf = cache.get("timeshift", cache_id, ext)
     vf.duration = int(minutes) * 60
     return await _serve_cached(request, vf)
 
