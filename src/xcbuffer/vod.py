@@ -21,7 +21,7 @@ import os
 import re
 import shutil
 import time
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -68,11 +68,56 @@ GROWTH_CHECKS_WITHOUT = 3
 # Playback time a catch-up programme's bitrate is measured over: its length
 # in the URL is that of the whole programme, not of what is recorded yet.
 RATE_SAMPLE_SECONDS = 20
-# How long a request waits for the provider to say where a minute starts.
-OFFSET_TIMEOUT = 20
-OFFSET_ATTEMPTS = 2
-OFFSET_RETRY_SECONDS = 1
+# How long the provider is asked where a minute starts, also while that
+# minute is not recorded yet; the TV's request waits that long and a little.
+OFFSET_TIMEOUT = 25
+# The provider refuses a connection opened right after a short one closed;
+# wait this long after asking where a minute starts or for more. Asked again
+# after a busy answer, the wait doubles up to this many times as long.
+PROVIDER_PAUSE_SECONDS = 1
+BUSY_PAUSES_MAX = 8
+# Waiting for a minute not recorded yet: give up when the programme has not
+# grown for this long, as it is no longer on air.
+NOT_GROWING_SECONDS = 15
+# A TV opening a catch-up programme on air this near the end of what is
+# known gets the size asked again first, if older than this. On air: grown
+# this recently.
+FRESH_SIZE_NEAR_END_SECONDS = 120
+FRESH_SIZE_SECONDS = 5
+FRESH_SIZE_TIMEOUT = 5
+ON_AIR_SECONDS = 5 * 60
 TS_PACKET = 188
+
+
+@dataclass
+class OffsetAsk:
+    """A TV's question where a minute of a catch-up programme starts,
+    waiting for the provider connection."""
+
+    upstream_path: str
+    headers: dict[str, str]
+    answer: asyncio.Future
+    deadline: float
+    # The provider's last answer: the end of what is recorded, as the
+    # minute before is still on air. Asked again once the copy is longer.
+    live_end: int | None = None
+    # While waiting for that: the copy's size seen, and when it last grew
+    size_seen: int = 0
+    grew_at: float = 0.0
+    # Busy answers so far, and not to ask again before this
+    busy: int = 0
+    retry_at: float = 0.0
+    # Requests waiting for the answer
+    waiters: int = 0
+
+
+class NotRecordedYet(Exception):
+    """The TV asked for a minute of a programme on air that is not recorded
+    yet, or moved on before it was."""
+
+
+# An answer to a request for an offset that has no use for it any more.
+LATER = object()
 
 
 def plausible_seconds(duration: float | None, size: int | None) -> float | None:
@@ -140,8 +185,8 @@ class VodFile:
         self._punch_unsupported = False
         # Catch-up: bytes per second of playback, measured from its PCR
         self.measured_rate: float | None = None
-        # Catch-up: when the provider was last asked for more, answers
-        # without more since, and checks finished in total
+        # Catch-up: when the provider last gave the size, timed checks for
+        # more answered without more since, and checks finished in total
         self._size_checked = 0.0
         self._without_growth = 0
         self.growth_checks = 0
@@ -150,7 +195,11 @@ class VodFile:
         # (None: the provider gave no usable answer), and the questions
         # waiting for the provider connection.
         self.offsets: dict[int, int | None] = {}
-        self._offset_asks: dict[int, tuple[str, dict[str, str], asyncio.Future]] = {}
+        self._offset_asks: dict[int, OffsetAsk] = {}
+        # When a question to the provider last ended (loop time), and when
+        # the copy last grew (wall time)
+        self._asked_at = 0.0
+        self._grew_at = 0.0
         self.write_pos: int | None = None
         self.rate = RateMeter()
         # Provider path including credentials; kept in memory only.
@@ -304,14 +353,16 @@ class VodFile:
             and time.time() - self._size_checked >= GROWTH_CHECK_SECONDS
         )
 
-    async def check_growth(self, timeout: float = 20) -> None:
+    async def check_growth(self, timeout: float = 20, *, rearm: bool = True) -> None:
         """Ask the provider at once whether a catch-up programme has grown,
-        for a TV asking for bytes past the end we know."""
+        for a TV asking for bytes past the end we know. rearm: also go on
+        checking on the timer, if it had stopped finding more."""
         if self.kind != "timeshift" or self.size is None:
             return
         done = self.growth_checks
         self._growth_asked = True
-        self._without_growth = 0
+        if rearm:
+            self._without_growth = 0
         self._want_foreground = self.cache.connection.holder is not self
         self._replan()
         loop = asyncio.get_running_loop()
@@ -320,48 +371,165 @@ class VodFile:
             await self._changed.wait(1)
         self._growth_asked = False
 
-    async def offset_of(self, minutes: int, upstream_path: str, headers: dict[str, str]) -> int | None:
+    async def refresh_size(self, pos: int) -> None:
+        """A TV opening a catch-up programme on air near the end of what we
+        know: ask the provider for the size first, so the TV is told as much
+        as the provider has, as without the proxy, and does not run out and
+        open the programme again sooner."""
+        if (
+            self.kind != "timeshift"
+            or self.size is None
+            or self._without_growth >= GROWTH_CHECKS_WITHOUT
+            or time.time() - self._grew_at >= ON_AIR_SECONDS
+            or self.size - pos >= FRESH_SIZE_NEAR_END_SECONDS * self.byte_rate
+            or time.time() - self._size_checked < FRESH_SIZE_SECONDS
+        ):
+            return
+        await self.check_growth(FRESH_SIZE_TIMEOUT, rearm=False)
+
+    async def offset_of(
+        self, minutes: int, upstream_path: str, headers: dict[str, str], gone: Callable[[], bool]
+    ) -> int | None:
         """Where the catch-up programme reaches the given number of minutes
         past its start. The provider joins archive minutes end to end, so
         that is the size of the programme that long, which upstream_path
         asks for. Asked once per minute, on this copy's provider connection;
-        None when the provider gives no plausible answer."""
+        None when the provider gives no plausible answer, or none in time.
+        Raises NotRecordedYet for a minute of a programme on air that is not
+        recorded in time, or when the TV moved on: gone() says it hung up."""
         if minutes in self.offsets:
             return self.offsets[minutes]
+        loop = asyncio.get_running_loop()
         ask = self._offset_asks.get(minutes)
         if ask is None:
-            ask = self._offset_asks[minutes] = (upstream_path, headers, asyncio.get_running_loop().create_future())
+            for other, waiting in list(self._offset_asks.items()):
+                if waiting.live_end is not None:
+                    # The TV moved on from a minute not recorded yet.
+                    self._answer_offset(other, LATER)
+            ask = self._offset_asks[minutes] = OffsetAsk(
+                upstream_path, headers, loop.create_future(), loop.time() + OFFSET_TIMEOUT
+            )
             self._replan()
+        ask.waiters += 1
         try:
-            return await asyncio.wait_for(asyncio.shield(ask[2]), OFFSET_TIMEOUT)
-        except TimeoutError:
-            return None
+            while not ask.answer.done() and not gone() and loop.time() < ask.deadline + 5:
+                await asyncio.wait([ask.answer], timeout=1)
+        finally:
+            ask.waiters -= 1
+            if not ask.waiters and not ask.answer.done():
+                # Nobody waits for the answer any more.
+                self._answer_offset(minutes, LATER)
+        answer = ask.answer.result() if ask.answer.done() else LATER
+        if answer is LATER:
+            raise NotRecordedYet()
+        return answer
 
-    async def _ask_offset(self, minutes: int) -> None:
-        upstream_path, headers, _ = self._offset_asks[minutes]
-        upstream = self.cache.upstream
-        total: int | None = None
-        for attempt in range(OFFSET_ATTEMPTS):
-            if attempt:
-                await asyncio.sleep(OFFSET_RETRY_SECONDS)
-            try:
-                async with await upstream.get(upstream.url(upstream_path), dict(headers, Range="bytes=0-0")) as resp:
-                    status = resp.status
-                    if status == 206:
-                        total = _parse_content_range(resp)[1]
-                    elif status == 200:
-                        total = resp.content_length
-            except (aiohttp.ClientError, TimeoutError, OSError, UpstreamError) as exc:
-                log.info("%s: could not ask where minute %d starts (%s)", self.label, minutes, exc)
-                continue
-            if status in (200, 206) or status in FATAL_STATUSES:
-                break
-            # Busy or failing for now, e.g. still counting the stream just
-            # closed, which one connection at a time makes likely.
-            log.info("%s: no answer where minute %d starts (%d)", self.label, minutes, status)
+    def _next_ask(self) -> tuple[int, OffsetAsk] | None:
+        """The question for the provider to ask next, if any. One waiting
+        for a minute not recorded yet waits for readers wanting bytes."""
+        for minutes, ask in self._offset_asks.items():
+            if ask.live_end is None:
+                return minutes, ask
+        if not self._offset_asks:
+            return None
+        target = self._next_fetch()
+        if target is not None and self.size is not None and target < self.size:
+            return None
+        return next(iter(self._offset_asks.items()))
+
+    @property
+    def _asking(self) -> bool:
+        """A question waits that a running download must make way for."""
+        return any(ask.live_end is None for ask in self._offset_asks.values())
+
+    async def _provider_pause(self, not_before: float = 0.0) -> None:
+        loop = asyncio.get_running_loop()
+        wait = max(self._asked_at + PROVIDER_PAUSE_SECONDS, not_before) - loop.time()
+        if wait > 0:
+            await asyncio.sleep(wait)
+
+    async def _offset_step(self, minutes: int, ask: OffsetAsk) -> None:
+        """One step towards where an asked-for minute starts, on the
+        downloader's turn: ask the provider, or, while that minute is not
+        recorded yet, whether the programme has grown."""
+        loop = asyncio.get_running_loop()
+        if loop.time() >= ask.deadline:
+            if ask.live_end is not None:
+                log.info("%s: minute %d was not recorded in time", self.label, minutes)
+                self._answer_offset(minutes, LATER)
+            else:
+                log.info("%s: no answer in time where minute %d starts", self.label, minutes)
+                self._answer_offset(minutes, None)
+            return
+        assert self.size is not None
+        if ask.live_end is not None and self.size <= ask.live_end:
+            if self.size > ask.size_seen:
+                ask.size_seen, ask.grew_at = self.size, loop.time()
+            elif loop.time() - ask.grew_at >= NOT_GROWING_SECONDS:
+                # Not on air: the programme ends before that minute.
+                log.info("%s: no longer grows; minute %d is not in it", self.label, minutes)
+                self._answer_offset(minutes, None)
+                return
+            await self._check_growth_now()
         else:
-            # No answer about the file: ask again next time.
-            self._answer_offset(minutes, None)
+            await self._provider_pause(ask.retry_at)
+            await self._ask_offset(minutes, ask)
+
+    async def _check_growth_now(self) -> None:
+        assert self.size is not None
+        # Asked for, not on the timer: does not count towards giving up.
+        self._growth_asked = True
+        try:
+            await self._fetch(self.size)
+        except (aiohttp.ClientError, TimeoutError, OSError, UpstreamError) as exc:
+            if self.stale:
+                self._drop_offset_asks()
+                return
+            log.info("%s: could not ask for more (%s)", self.label, exc)
+            self._growth_checked(grew=None)
+
+    async def _ask_offset(self, minutes: int, ask: OffsetAsk) -> None:
+        upstream = self.cache.upstream
+        loop = asyncio.get_running_loop()
+        total: int | None = None
+        status = 0
+        try:
+            async with await upstream.get(
+                upstream.url(ask.upstream_path), dict(ask.headers, Range="bytes=0-0")
+            ) as resp:
+                status = resp.status
+                if status == 206:
+                    total = _parse_content_range(resp)[1]
+                elif status == 200:
+                    total = resp.content_length
+        except (aiohttp.ClientError, TimeoutError, OSError, UpstreamError) as exc:
+            log.info("%s: could not ask where minute %d starts (%s)", self.label, minutes, exc)
+        finally:
+            self._asked_at = loop.time()
+        if status not in (200, 206) and status not in FATAL_STATUSES:
+            # Busy or failing for now, e.g. still counting the stream just
+            # closed, which one connection at a time makes likely: ask again,
+            # a little later each time.
+            if status:
+                log.info("%s: no answer where minute %d starts (%d)", self.label, minutes, status)
+            ask.busy += 1
+            ask.retry_at = self._asked_at + PROVIDER_PAUSE_SECONDS * min(2**ask.busy, BUSY_PAUSES_MAX)
+            return
+        assert self.size is not None
+        if total is not None and self.kind == "timeshift" and total >= self.size:
+            # The programme reaches no further than the end of what is
+            # recorded, as the minute before is still on air, or our size is
+            # old. Not where the minute starts: ask again once the copy is
+            # longer. Unless far short of where the bitrate puts the minute:
+            # skipped past what is recorded, which waiting will not fix soon.
+            if total < self._expected_offset(minutes) / 2 - 8 * 1024 * 1024:
+                log.info("%s: minute %d is not recorded yet (provider said %d)", self.label, minutes, total)
+                self._answer_offset(minutes, LATER)
+                return
+            if ask.live_end is None:
+                log.info("%s: minute %d is at the end of what is recorded; waiting for more", self.label, minutes)
+                ask.size_seen, ask.grew_at = self.size, loop.time()
+            ask.live_end = total
             return
         offset = total if total is not None and self._plausible_offset(minutes, total) else None
         log.info("%s: minute %d starts at %s (provider said %s)", self.label, minutes, offset, total)
@@ -369,20 +537,24 @@ class VodFile:
         self._save_meta()
         self._answer_offset(minutes, offset)
 
+    def _expected_offset(self, minutes: int) -> float:
+        return minutes * 60 * self.byte_rate
+
     def _plausible_offset(self, minutes: int, offset: int) -> bool:
         """Whole TS packets, inside the file, and not far from where the
         bitrate puts that minute."""
-        expected = minutes * 60 * self.byte_rate
+        expected = self._expected_offset(minutes)
         return (
             offset % TS_PACKET == 0
             and 0 < offset < (self.size or 0)
             and abs(offset - expected) <= expected / 2 + 8 * 1024 * 1024
         )
 
-    def _answer_offset(self, minutes: int, offset: int | None) -> None:
+    def _answer_offset(self, minutes: int, offset: int | None | object) -> None:
         ask = self._offset_asks.pop(minutes, None)
-        if ask and not ask[2].done():
-            ask[2].set_result(offset)
+        if ask and not ask.answer.done():
+            ask.answer.set_result(offset)
+            self._kick()
 
     def _drop_offset_asks(self) -> None:
         for minutes in list(self._offset_asks):
@@ -497,7 +669,7 @@ class VodFile:
         """Stop a download the decision no longer wants, e.g. for a reader that
         now waits elsewhere, without waiting for its next chunk."""
         pos = self.write_pos
-        if self._fetch_task and pos is not None and (self._offset_asks or self._next_fetch(pos) != pos):
+        if self._fetch_task and pos is not None and (self._asking or self._next_fetch(pos) != pos):
             self._fetch_task.cancel()
         self._kick()
 
@@ -561,14 +733,14 @@ class VodFile:
     async def _download_while_wanted(self) -> None:
         failures = 0
         while not self._preempted:
-            if self._offset_asks:
+            if ask := self._next_ask():
                 # No fetch runs now; _replan must not take the question
                 # for one and cut it short.
                 self.write_pos = None
                 # Cut short, the question stays asked: it is asked again
                 # when the connection is back, or dropped when the copy is
                 # no longer watched.
-                await self._interruptible(self._ask_offset(next(iter(self._offset_asks))))
+                await self._interruptible(self._offset_step(*ask))
                 continue
             target = self._next_fetch()
             if target is None:
@@ -587,7 +759,7 @@ class VodFile:
                     # Asking for more of a catch-up programme failed; what
                     # is on disk is still good.
                     log.info("%s: could not ask for more (%s)", self.label, exc)
-                    self._growth_checked(grew=False)
+                    self._growth_checked(grew=None)
                     continue
                 failures += 1
                 self.last_error = str(exc) or type(exc).__name__
@@ -602,24 +774,39 @@ class VodFile:
                 await self._interruptible(asyncio.sleep(min(2**failures, 20)))
 
     async def _fetch(self, start: int) -> None:
-        assert self._upstream_path is not None
-        upstream = self.cache.upstream
+        if self.kind == "timeshift":
+            await self._provider_pause()
         growth_check = self.size is not None and start >= self.size
+        # Only checks on the timer count towards giving up on growth.
+        timed = growth_check and not self._growth_asked
         if growth_check:
             self._growth_asked = False
             self._size_checked = time.time()
+        try:
+            await self._fetch_from(start, growth_check, timed)
+        finally:
+            if growth_check:
+                self._asked_at = asyncio.get_running_loop().time()
+
+    async def _fetch_from(self, start: int, growth_check: bool, timed: bool) -> None:
+        assert self._upstream_path is not None
+        upstream = self.cache.upstream
         headers = dict(self._headers, Range=f"bytes={start}-")
         async with await upstream.get(upstream.url(self._upstream_path), headers) as resp:
             if growth_check and resp.status != 206:
-                # Nothing past the end (416), or an answer that tells
-                # nothing, such as the whole file (200): keep the copy.
-                self._growth_checked(grew=False)
+                # Nothing past the end (416), an answer that tells nothing,
+                # such as the whole file (200), or the programme gone: keep
+                # the copy. Busy is no answer at all.
+                ended = resp.status in (200, 416) or resp.status in FATAL_STATUSES
+                self._growth_checked(grew=False if ended and timed else None)
                 return
             if resp.status == 416:
                 self._mark_stale("provider rejected the byte range")
             if resp.status not in (200, 206):
                 raise UpstreamError(resp.status)
             offset, total = _parse_content_range(resp) if resp.status == 206 else (0, None)
+            if total:
+                self._size_checked = time.time()
             if not total:
                 # Without byte ranges and a known size a seek would mean
                 # downloading again from the start: relay instead.
@@ -635,7 +822,7 @@ class VodFile:
                 # A programme still on air grows while it is recorded.
                 self._grow(total)
             elif growth_check and total == self.size:
-                self._growth_checked(grew=False)
+                self._growth_checked(grew=False if timed else None)
                 return
             elif total != self.size:
                 self._mark_stale(f"size changed from {self.size} to {total}")
@@ -663,7 +850,7 @@ class VodFile:
                     self.trim_played()
                     self._save_meta()
                     self.cache.enforce_budget(self)
-                if self._offset_asks or self._next_fetch(pos) != pos:
+                if self._asking or self._next_fetch(pos) != pos:
                     return
             if pos == offset:
                 raise UpstreamError(502, "provider sent no data")
@@ -731,11 +918,16 @@ class VodFile:
         log.info("%s: grew from %d to %d bytes", self.label, self.size, size)
         os.ftruncate(self._open(), size)
         self.size = size
+        self._grew_at = time.time()
         self._save_meta()
         self._growth_checked(grew=True)
 
-    def _growth_checked(self, *, grew: bool) -> None:
-        self._without_growth = 0 if grew else self._without_growth + 1
+    def _growth_checked(self, *, grew: bool | None) -> None:
+        """grew None: an answer that does not count, either way."""
+        if grew:
+            self._without_growth = 0
+        elif grew is not None:
+            self._without_growth += 1
         self.growth_checks += 1
         self._changed.notify()
 

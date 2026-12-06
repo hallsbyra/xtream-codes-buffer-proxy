@@ -23,11 +23,13 @@ single connection at a time.
   downloaded ahead while you pause, with seeking. Times are worked out from
   the programme's bitrate, measured as it downloads. A programme still on air
   keeps growing: while it is watched to its end, the proxy asks the provider
-  for more, and also when the player asks for bytes past the end it knows.
-  Players skip back, or far ahead, by asking for the programme again with a
+  for more, and also when the player asks for bytes past the end it knows,
+  or opens it near that end. Players skip back, or far ahead, by asking for the programme again with a
   later start minute. The provider joins archive minutes end to end, so the
   proxy serves that from the copy it has, from where that minute starts,
-  which it asks the provider once per minute. The last half hour behind the
+  which it asks the provider once per minute. Caught up with the broadcast,
+  a player asks for a minute just before it is recorded: the proxy waits for
+  it, up to 25 s, instead of passing on the provider's error. The last half hour behind the
   viewer is kept for skipping back.
 - **Live channels** are written to a disk buffer of the same window. Pausing
   the player makes it fall behind live while the buffer keeps filling. If the

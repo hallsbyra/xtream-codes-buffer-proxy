@@ -6,9 +6,10 @@ import re
 from urllib.parse import urlsplit
 
 import aiohttp
+import pytest
 from aiohttp import web
 
-from conftest import MOVIE, status, ts_packets, wait_for
+from conftest import MINUTE_PACKETS, MOVIE, status, ts_packets, wait_for
 from xcbuffer import app as app_module
 from xcbuffer import vod as vod_module
 from xcbuffer.app import CONNECTION, RELAY, VOD, VPN, _relay_token
@@ -572,21 +573,182 @@ async def test_quick_skips_share_the_copy(provider, settings, make_proxy):
 
 
 async def test_a_busy_answer_is_asked_again(provider, settings, make_proxy, monkeypatch):
-    monkeypatch.setattr(vod_module, "OFFSET_RETRY_SECONDS", 0.01)
-    provider.refuse_minutes, provider.refuse_status, provider.refuse_times = 1, 503, 1
+    provider.refuse_minutes, provider.refuse_status, provider.refuse_times = 1, 503, 2
     client = await make_proxy(settings)
     await (await client.get(CATCHUP_URL)).read()
-    # Busy once, right after the stream closed: asked again at once.
+    # Busy, right after the stream closed: asked again until it answers.
     assert await (await client.get(catchup("15-01"))).read() == provider.window(1, 3)
     assert len((await status(client))["vod"]) == 1
-    provider.refuse_minutes, provider.refuse_times = 2, 2
-    # Busy for longer: a copy of its own for now.
+    assert [r for r in provider.timeshift_requests if r[1] == 1] == [(0, 1, "bytes=0-0")] * 3
+    # Busy for longer than the TV is kept waiting: a copy of its own for now.
+    monkeypatch.setattr(vod_module, "OFFSET_TIMEOUT", 0.5)
+    provider.refuse_minutes, provider.refuse_times = 2, None
     assert await (await client.get(catchup("15-02"))).read() == provider.window(2, 4)
+    assert len((await status(client))["vod"]) == 2
     # Back to the first copy and skip again: asked again, served from it.
+    provider.refuse_times = 0
     await (await client.get(CATCHUP_URL, headers={"Range": "bytes=0-999"})).read()
     assert await (await client.get(catchup("15-02"))).read() == provider.window(2, 2)
-    assert [r for r in provider.timeshift_requests if r[1] == 1] == [(0, 1, "bytes=0-0")] * 2
-    assert [r for r in provider.timeshift_requests if r[1] == 2] == [(0, 2, "bytes=0-0")] * 3
+
+
+def record_on_air(provider, minutes: float) -> None:
+    """The archive as recorded so far, the last minute still being written."""
+    whole = int(minutes)
+    archive = [ts_packets(i * MINUTE_PACKETS * 0.004, MINUTE_PACKETS) for i in range(whole + 1)]
+    archive[whole] = archive[whole][:int(MINUTE_PACKETS * (minutes - whole)) * 188]
+    provider.archive = [m for m in archive if m]
+
+
+async def test_a_minute_not_recorded_yet_is_waited_for(provider, settings, make_proxy):
+    record_on_air(provider, 3.5)
+    client = await make_proxy(settings)
+    assert await (await client.get(catchup("15-00", 6))).read() == provider.window(0, 6)
+    # Caught up with the broadcast, the TV asks for 15:04 a little before
+    # it is recorded. The provider says the programme reaches the end of
+    # what is recorded so far: not where 15:04 starts.
+    tv = asyncio.ensure_future(client.get(catchup("15-04", 6)))
+    await wait_for(lambda: _asked(provider, (0, 4, "bytes=0-0")))
+    await asyncio.sleep(0.2)
+    assert not tv.done()
+    record_on_air(provider, 4.5)
+    resp = await asyncio.wait_for(tv, 10)
+    assert await resp.read() == provider.window(4, 2)
+    # Served from the copy; 15:04 was not asked for before it was recorded,
+    # and where it starts is kept.
+    assert len((await status(client))["vod"]) == 1
+    assert not [r for r in provider.timeshift_requests if r[0] == 4]
+    assert await (await client.get(catchup("15-04", 6))).read() == provider.window(4, 2)
+    assert [r for r in provider.timeshift_requests if r[1] == 4][-1] == (0, 4, "bytes=0-0")
+    asks = len([r for r in provider.timeshift_requests if r[1] == 4])
+    await (await client.get(catchup("15-04", 6))).read()
+    assert len([r for r in provider.timeshift_requests if r[1] == 4]) == asks
+
+
+async def _asked(provider, request) -> bool:
+    return request in provider.timeshift_requests
+
+
+async def test_waiting_for_a_minute_lets_the_tv_read_on(provider, settings, make_proxy, monkeypatch):
+    monkeypatch.setattr(vod_module, "PROVIDER_PAUSE_SECONDS", 0.2)
+    record_on_air(provider, 3.5)
+    provider.movie_delay = 0.5
+    client = await make_proxy(settings)
+    tv = await client.get(catchup("15-00", 6))
+    await tv.content.readexactly(1000)
+    tv.close()
+    ask = asyncio.ensure_future(client.get(catchup("15-04", 6)))
+    await wait_for(lambda: _asked(provider, (0, 4, "bytes=0-0")))
+    await asyncio.sleep(0.2)
+    # While 15:04 is waited for, the programme is read from a part not on
+    # disk yet: it is downloaded at once.
+    provider.movie_delay = 0.02
+    loop = asyncio.get_running_loop()
+    began = loop.time()
+    resp = await client.get(catchup("15-00", 6), headers={"Range": "bytes=1500000-"})
+    await asyncio.wait_for(resp.content.readexactly(1000), 30)
+    assert loop.time() - began < 2
+    resp.close()
+    assert not ask.done()
+    ask.cancel()
+
+
+async def test_a_tv_giving_up_on_a_minute_ends_the_wait(provider, settings, make_proxy, monkeypatch):
+    monkeypatch.setattr(vod_module, "PROVIDER_PAUSE_SECONDS", 0.05)
+    record_on_air(provider, 3.5)
+    client = await make_proxy(settings)
+    assert await (await client.get(catchup("15-00", 6))).read() == provider.window(0, 6)
+    ask = asyncio.ensure_future(client.get(catchup("15-04", 6)))
+    await wait_for(lambda: _asked(provider, (0, 4, "bytes=0-0")))
+    await asyncio.sleep(0.3)
+    end = f"bytes={len(provider.window(0, 6))}-"
+
+    def checks() -> int:
+        return len([r for r in provider.timeshift_requests if r[2] == end])
+
+    assert checks() > 0
+    # The TV hangs up: nobody waits for 15:04, the provider is not asked
+    # whether the programme has grown any more.
+    ask.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await ask
+    await asyncio.sleep(1.5)
+    before = checks()
+    await asyncio.sleep(1)
+    assert checks() == before
+
+
+async def test_a_minute_not_recorded_in_time_is_not_a_copy_of_its_own(provider, settings, make_proxy, monkeypatch):
+    monkeypatch.setattr(vod_module, "OFFSET_TIMEOUT", 1)
+    record_on_air(provider, 3.5)
+    client = await make_proxy(settings)
+    assert await (await client.get(catchup("15-00", 6))).read() == provider.window(0, 6)
+    # The TV is told to come back, as the provider would say it is gone;
+    # the copy being watched keeps the connection.
+    resp = await client.get(catchup("15-04", 6))
+    assert resp.status == 503
+    s = await status(client)
+    assert s["viewer"]["content"] == "timeshift 5_2026-10-26_15-00_6"
+    assert len(s["vod"]) == 1
+    assert not [r for r in provider.timeshift_requests if r[0] == 4]
+
+
+async def test_opening_near_the_end_of_a_programme_on_air_asks_its_size(provider, settings, make_proxy, monkeypatch):
+    monkeypatch.setattr(vod_module, "FRESH_SIZE_SECONDS", 0.05)
+    client = await make_proxy(settings)
+    recorded = provider.programme
+    assert await (await client.get(CATCHUP_URL)).read() == recorded
+    # Found to grow: on air.
+    more_programme(provider, 10)
+    await (await client.get(CATCHUP_URL, headers={"Range": f"bytes={len(recorded)}-"})).read()
+    more_programme(provider, 30)
+    await asyncio.sleep(0.1)
+    # Opened again from 15:03, near the end of what the proxy knows: the TV
+    # is told what the provider has now, not what it had.
+    tv = await client.get(catchup("15-03"))
+    assert int(tv.headers["Content-Length"]) == len(provider.window(3, 1))
+    assert await tv.read() == provider.window(3, 1)
+    # Its look at the end for the length asks nothing.
+    requests = len(provider.timeshift_requests)
+    await asyncio.sleep(0.1)
+    end = len(provider.window(3, 1)) - 2_000_000
+    assert await (await client.get(catchup("15-03"), headers={"Range": f"bytes={end}-"})).read() == (
+        provider.window(3, 1)[end:]
+    )
+    assert len(provider.timeshift_requests) == requests
+
+
+async def test_opening_a_finished_programme_asks_nothing(provider, settings, make_proxy, monkeypatch):
+    monkeypatch.setattr(vod_module, "FRESH_SIZE_SECONDS", 0.05)
+    client = await make_proxy(settings)
+    assert await (await client.get(CATCHUP_URL)).read() == provider.programme
+    assert await (await client.get(catchup("15-03"))).read() == provider.window(3, 1)
+    # Opened again near its end: nothing to ask, the programme is over.
+    requests = len(provider.timeshift_requests)
+    for _ in range(3):
+        await asyncio.sleep(0.1)
+        assert await (await client.get(catchup("15-03"))).read() == provider.window(3, 1)
+    assert len(provider.timeshift_requests) == requests
+
+
+@pytest.mark.parametrize("past_end", [416, 404])
+async def test_checks_for_more_stop_at_the_end(provider, settings, make_proxy, monkeypatch, past_end):
+    monkeypatch.setattr(vod_module, "GROWTH_CHECK_SECONDS", 0.1)
+    serve = provider._serve_file
+
+    async def answer(request, body, content_type):
+        rng = request.headers.get("Range")
+        if rng and int(rng.split("=")[1].split("-")[0]) >= len(body):
+            return web.Response(status=past_end)
+        return await serve(request, body, content_type)
+
+    provider._serve_file = answer
+    client = await make_proxy(settings)
+    assert await (await client.get(CATCHUP_URL)).read() == provider.programme
+    for _ in range(20):
+        await asyncio.sleep(0.15)
+        await (await client.get(CATCHUP_URL, headers={"Range": "bytes=0-999"})).read()
+    checks = [r for r in provider.timeshift_requests if r[2] not in ("", "bytes=0-")]
+    assert len(checks) == vod_module.GROWTH_CHECKS_WITHOUT
 
 
 async def test_another_length_is_a_copy_of_its_own(provider, settings, make_proxy):

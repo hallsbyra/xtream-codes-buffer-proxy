@@ -8,6 +8,7 @@ from datetime import datetime
 import pytest
 from aiohttp import web
 
+from xcbuffer import vod as vod_module
 from xcbuffer.app import create_app
 from xcbuffer.config import Settings
 
@@ -115,6 +116,9 @@ class FakeProvider:
             start, minutes = request.query["start"], int(request.query["duration"])
         first = int((datetime.strptime(start, "%Y-%m-%d:%H-%M") - ARCHIVE_START).total_seconds() // 60)
         self.timeshift_requests.append((first, minutes, request.headers.get("Range", "")))
+        if first >= len(self.archive):
+            # Not recorded yet.
+            raise web.HTTPGone()
         if minutes == self.refuse_minutes and self.refuse_times != 0:
             if self.refuse_times is not None:
                 self.refuse_times -= 1
@@ -189,6 +193,11 @@ class FakeGluetun:
 
     async def public_ip(self, request: web.Request) -> web.Response:
         return web.json_response({"public_ip": "198.51.100.7", "city": "Amsterdam", "country": "Netherlands"})
+
+
+@pytest.fixture(autouse=True)
+def quick_provider_pause(monkeypatch):
+    monkeypatch.setattr(vod_module, "PROVIDER_PAUSE_SECONDS", 0.01)
 
 
 @pytest.fixture

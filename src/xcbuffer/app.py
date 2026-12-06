@@ -28,7 +28,7 @@ from .connection import ProviderConnection
 from .live import LiveManager
 from .tunables import Tunables
 from .upstream import API_TIMEOUT, CHUNK, Upstream, UpstreamError, forward_headers
-from .vod import NotCacheable, VodCache, VodFile
+from .vod import NotCacheable, NotRecordedYet, VodCache, VodFile
 from .vpn import VpnMonitor
 
 log = logging.getLogger(__name__)
@@ -335,6 +335,13 @@ async def _serve_cached(
         return web.Response(status=exc.status, text=str(exc))
     assert vf.size is not None
     try:
+        asked = parse_range(request.headers.get("Range"), vf.size - offset)
+    except ValueError:
+        asked = None
+    if not asked or asked[0] == 0:
+        # Opened from the start, not a look at the end for the length.
+        await vf.refresh_size(offset)
+    try:
         byte_range = parse_range(request.headers.get("Range"), vf.size - offset)
     except ValueError:
         # Past the end we know: a catch-up programme still on air may have
@@ -523,7 +530,31 @@ async def timeshift(request: web.Request) -> web.StreamResponse:
         offset = 0
         if into:
             vf.request(upstream_path, headers)
-            offset = await vf.offset_of(into, _timeshift_path(request, start, into), headers)
+            asked = time.monotonic()
+
+            def gone() -> bool:
+                return request.transport is None or request.transport.is_closing()
+
+            try:
+                offset = await vf.offset_of(into, _timeshift_path(request, start, into), headers, gone)
+            except NotRecordedYet:
+                # Not recorded yet, or the TV moved on: a copy of its own
+                # would only get the provider's error, and take the
+                # connection from the copy being watched.
+                offset = None
+                answer = web.Response(status=503, text="not recorded yet")
+            else:
+                answer = None
+            waited = time.monotonic() - asked
+            if waited >= 2:
+                log.info("%s: waited %.0f s for where minute %d starts; the TV %s", label, waited, into,
+                         "had gone" if gone() else "was still there")
+            if answer is None and offset is None and (gone() or not vf.current):
+                # Not watched any more: a copy of its own would take the
+                # provider connection from what the TV plays now.
+                answer = web.Response(status=503, text="no longer watched")
+            if answer is not None:
+                return answer
         if offset is not None:
             log.info("%s: served from %s, %d minutes in", label, vf.label, into)
             return await _serve_cached(request, vf, upstream_path, offset)
