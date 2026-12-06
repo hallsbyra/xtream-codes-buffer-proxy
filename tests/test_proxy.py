@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import re
 from urllib.parse import urlsplit
@@ -833,6 +834,21 @@ async def test_catch_up_without_byte_ranges_is_relayed(provider, settings, make_
     await resp.content.readexactly(188)
     assert client.app[CONNECTION].holder is client.app[RELAY]
     resp.close()
+
+
+async def test_api_calls_are_logged_without_credentials(provider, settings, make_proxy, caplog):
+    caplog.set_level(logging.INFO, logger="xcbuffer.app")
+    client = await make_proxy(settings)
+    for _ in range(2):
+        query = "username=secretuser&password=secretpass&action=get_short_epg&stream_id=5"
+        await (await client.get(f"/player_api.php?{query}")).read()
+    await (await client.get("/xmltv.php?username=secretuser&password=secretpass")).read()
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("api ")]
+    assert lines == [
+        "api /player_api.php?action&password&stream_id&username action get_short_epg (from 127.0.0.1)",
+        "api /xmltv.php?password&username (from 127.0.0.1)",
+    ]
+    assert "secret" not in caplog.text
 
 
 async def test_player_hanging_up_before_the_answer_logs_no_error(settings, make_proxy, aiohttp_server, caplog):

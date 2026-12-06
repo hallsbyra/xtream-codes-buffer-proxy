@@ -265,6 +265,11 @@ def _unavailable(request: web.Request) -> web.Response | None:
 async def api(request: web.Request) -> web.Response:
     if blocked := _unavailable(request):
         return blocked
+    # What the TV fetches through us, e.g. the programme guide: the path is
+    # one of the API's own, the query only by its names.
+    action = request.query.get("action", "")
+    shape = request.path + ("?" + "&".join(sorted(request.query)) if request.query else "")
+    _log_change(request, f"api {shape}" + (f" action {action}" if action.isidentifier() else ""))
     settings = request.app[SETTINGS]
     upstream = request.app[UPSTREAM]
     try:
